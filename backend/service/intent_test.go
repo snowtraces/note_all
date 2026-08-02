@@ -120,6 +120,28 @@ func containsAny(s string, keywords ...string) bool {
 	return false
 }
 
+func TestIntentAnalyzer_BareEntityFastRoute(t *testing.T) {
+	analyzer := NewIntentAnalyzer()
+
+	for _, query := range []string{"图工程", "Go", "vector database", "DeepSeek R1"} {
+		if !analyzer.isBareEntityLookup(query) {
+			t.Errorf("明确裸实体应走规则快路由: %q", query)
+		}
+		result := analyzer.Analyze(query, nil, &SessionContext{})
+		if result.Type != IntentSearch || result.Confidence != 0.82 {
+			t.Errorf("裸实体意图错误: query=%q, got=%s/%.2f", query, result.Type, result.Confidence)
+		}
+	}
+
+	for _, query := range []string{
+		"为什么", "我觉得不错", "帮我查图工程", "图工程是什么？", "整理成列表",
+	} {
+		if analyzer.isBareEntityLookup(query) {
+			t.Errorf("非裸实体不应走规则快路由: %q", query)
+		}
+	}
+}
+
 // TestIntentAnalyzer_Comprehensive 全面测试 7 大核心意图类型及其规则
 func TestIntentAnalyzer_Comprehensive(t *testing.T) {
 	// 启动 Mock 大模型服务
@@ -297,7 +319,7 @@ func TestIntentAnalyzer_MultiTurnContext(t *testing.T) {
 	analyzer := NewIntentAnalyzer()
 
 	// 准备几组不同场景下的多轮历史与上下文数据
-	
+
 	// 场景 A：149 类型的未找到文档新建引导场景
 	historyGo := []ConversationMessage{
 		{
@@ -501,6 +523,70 @@ func TestIsRelatedToHistory(t *testing.T) {
 					tt.name, tt.query, tt.expected, got)
 			} else {
 				t.Logf("✓ 成功通过关联验证: [%s] -> %v", tt.name, got)
+			}
+		})
+	}
+}
+
+func TestIntentAnalyzer_FollowUpRequiresContextRelation(t *testing.T) {
+	analyzer := NewIntentAnalyzer()
+	unrelatedHistory := []ConversationMessage{
+		{Role: "user", Content: "帮我查 Docker 部署"},
+		{Role: "assistant", Content: "这里是 Docker 部署相关笔记。"},
+	}
+	relatedHistory := []ConversationMessage{
+		{Role: "user", Content: "图工程"},
+		{Role: "assistant", Content: "已找到图工程相关笔记。"},
+	}
+	context := &SessionContext{
+		ActiveDocuments: []uint{1},
+		ActiveTopic:     "Docker 部署",
+		LastIntent:      "search",
+	}
+
+	tests := []struct {
+		name     string
+		query    string
+		history  []ConversationMessage
+		expected IntentType
+	}{
+		{
+			name:     "独立实体问句不能挂到无关历史",
+			query:    "图工程是什么",
+			history:  unrelatedHistory,
+			expected: IntentSearch,
+		},
+		{
+			name:     "带指示词但含独立实体仍需校验历史",
+			query:    "这个图工程是什么",
+			history:  unrelatedHistory,
+			expected: IntentSearch,
+		},
+		{
+			name:     "相同实体的问句允许承接",
+			query:    "图工程是什么",
+			history:  relatedHistory,
+			expected: IntentFollowUp,
+		},
+		{
+			name:     "纯追问语句允许承接",
+			query:    "为什么",
+			history:  unrelatedHistory,
+			expected: IntentFollowUp,
+		},
+		{
+			name:     "身份问句不能误判为知识检索",
+			query:    "你的中文名是什么",
+			history:  nil,
+			expected: IntentFreeChat,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := analyzer.Analyze(tt.query, tt.history, context)
+			if got.Type != tt.expected {
+				t.Fatalf("Analyze(%q) expected %s, got %s", tt.query, tt.expected, got.Type)
 			}
 		})
 	}

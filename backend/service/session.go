@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"time"
 
 	"note_all_backend/global"
@@ -16,20 +17,23 @@ import (
 
 // 会话管理参数
 const (
-	MaxKeepTurns    = 4   // 保留最近 4 轮对话
-	SummaryMaxChars = 500 // 摘要最大字数
+	MaxKeepTurns            = 4   // 压缩后保留最近 4 轮对话
+	CompressionTriggerTurns = 8   // 例行压缩累计到 8 轮后再批量执行
+	SummaryMaxChars         = 500 // 摘要最大字数
 )
+
+var activeCompressionJobs sync.Map
 
 // SessionManager 会话管理器
 type SessionManager struct{}
 
 // ConversationSession 内存中的会话结构
 type ConversationSession struct {
-	ID          uint
-	Title       string
-	Messages    []ConversationMessage
-	Context     *SessionContext
-	CreatedAt   time.Time
+	ID        uint
+	Title     string
+	Messages  []ConversationMessage
+	Context   *SessionContext
+	CreatedAt time.Time
 }
 
 // SessionContext 会话上下文
@@ -42,10 +46,10 @@ type SessionContext struct {
 
 // ConversationMessage 内存中的消息结构
 type ConversationMessage struct {
-	Role       string    // user / assistant / system
+	Role       string // user / assistant / system
 	Content    string
-	References []uint    // 引用的文档 ID
-	Intent     string    // 该轮意图
+	References []uint // 引用的文档 ID
+	Intent     string // 该轮意图
 	Timestamp  time.Time
 }
 
@@ -218,6 +222,28 @@ func (sm *SessionManager) UpdateContext(sessionID uint, context *SessionContext)
 
 // CompressHistory 压缩长对话历史（增强版：恢复工作语义）
 func (sm *SessionManager) CompressHistory(sessionID uint) error {
+	return sm.compressHistoryWithThreshold(sessionID, MaxKeepTurns*2)
+}
+
+// CompressHistoryAsync 将例行历史压缩移出用户回答的同步返回路径，并按会话去重。
+// QueryLoop 的 token 紧急压缩仍使用同步 CompressHistory，不受此批量阈值影响。
+func (sm *SessionManager) CompressHistoryAsync(sessionID uint) {
+	if sessionID == 0 {
+		return
+	}
+	if _, loaded := activeCompressionJobs.LoadOrStore(sessionID, struct{}{}); loaded {
+		return
+	}
+
+	go func() {
+		defer activeCompressionJobs.Delete(sessionID)
+		if err := sm.compressHistoryWithThreshold(sessionID, CompressionTriggerTurns*2); err != nil {
+			log.Printf("[SessionManager] 后台压缩会话 %d 失败: %v", sessionID, err)
+		}
+	}()
+}
+
+func (sm *SessionManager) compressHistoryWithThreshold(sessionID uint, threshold int) error {
 	if sessionID == 0 {
 		return nil
 	}
@@ -228,7 +254,7 @@ func (sm *SessionManager) CompressHistory(sessionID uint) error {
 		Where("chat_session_id = ?", sessionID).
 		Count(&count)
 
-	if count <= MaxKeepTurns*2 {
+	if !shouldCompressMessageCount(count, threshold) {
 		return nil // 无需压缩
 	}
 
@@ -274,12 +300,16 @@ func (sm *SessionManager) CompressHistory(sessionID uint) error {
 	return nil
 }
 
+func shouldCompressMessageCount(count int64, threshold int) bool {
+	return threshold >= 0 && count > int64(threshold)
+}
+
 // WorkSemantic 工作语义（压缩后需恢复）
 type WorkSemantic struct {
-	ActiveDocs   []uint // 活跃文档 ID
-	ActiveTopic  string // 活跃话题
-	LastIntent   string // 上轮意图
-	KeyFindings  string // 关键发现
+	ActiveDocs  []uint // 活跃文档 ID
+	ActiveTopic string // 活跃话题
+	LastIntent  string // 上轮意图
+	KeyFindings string // 关键发现
 }
 
 // extractWorkSemantic 从消息中提取工作语义
@@ -324,8 +354,9 @@ func (sm *SessionManager) extractWorkSemantic(messages []models.ChatMessage) Wor
 				break
 			}
 		}
-		if len(lastUserMsg) > 30 {
-			semantic.ActiveTopic = lastUserMsg[:30]
+		lastUserRunes := []rune(lastUserMsg)
+		if len(lastUserRunes) > 30 {
+			semantic.ActiveTopic = string(lastUserRunes[:30])
 		} else {
 			semantic.ActiveTopic = lastUserMsg
 		}
@@ -361,9 +392,9 @@ func (sm *SessionManager) generateSummaryWithWorkSemantic(messages []models.Chat
 	prompt += "\n输出格式：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：..."
 
 	// 调用 LLM
-	summary, err := pkg.AskAI([]map[string]string{
+	summary, err := pkg.AskAIWithConfig([]map[string]string{
 		{"role": "user", "content": prompt},
-	}, "你是一个对话摘要助手，擅长精炼总结对话要点。")
+	}, "你是一个对话摘要助手，擅长精炼总结对话要点。", 1024)
 
 	if err != nil {
 		log.Printf("[SessionManager] 摘要生成失败: %v", err)
@@ -371,8 +402,9 @@ func (sm *SessionManager) generateSummaryWithWorkSemantic(messages []models.Chat
 		summary = fmt.Sprintf("历史对话摘要：涉及文档 %v，话题：%s", semantic.ActiveDocs, semantic.ActiveTopic)
 	}
 
-	if len(summary) > SummaryMaxChars {
-		summary = summary[:SummaryMaxChars] + "..."
+	summaryRunes := []rune(summary)
+	if len(summaryRunes) > SummaryMaxChars {
+		summary = string(summaryRunes[:SummaryMaxChars]) + "..."
 	}
 
 	// 添加工作语义标记（便于恢复）
@@ -412,17 +444,18 @@ func (sm *SessionManager) generateSummary(messages []models.ChatMessage) string 
 	prompt += "\n输出格式（不超过500字）：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：..."
 
 	// 调用 LLM
-	summary, err := pkg.AskAI([]map[string]string{
+	summary, err := pkg.AskAIWithConfig([]map[string]string{
 		{"role": "user", "content": prompt},
-	}, "你是一个对话摘要助手，擅长精炼总结对话要点。")
+	}, "你是一个对话摘要助手，擅长精炼总结对话要点。", 1024)
 
 	if err != nil {
 		log.Printf("[SessionManager] 摘要生成失败: %v", err)
 		return "历史对话摘要生成失败"
 	}
 
-	if len(summary) > SummaryMaxChars {
-		summary = summary[:SummaryMaxChars] + "..."
+	summaryRunes := []rune(summary)
+	if len(summaryRunes) > SummaryMaxChars {
+		summary = string(summaryRunes[:SummaryMaxChars]) + "..."
 	}
 
 	return summary

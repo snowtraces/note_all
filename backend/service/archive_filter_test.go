@@ -17,7 +17,7 @@ func setupTestDB(t *testing.T) *gorm.DB {
 	if err != nil {
 		t.Fatalf("无法打开内存数据库: %v", err)
 	}
-	if err := db.AutoMigrate(&models.NoteItem{}, &models.NoteTag{}, &models.NoteLink{}); err != nil {
+	if err := db.AutoMigrate(&models.NoteItem{}, &models.NoteTag{}, &models.NoteLink{}, &models.NoteChunk{}); err != nil {
 		t.Fatalf("迁移失败: %v", err)
 	}
 	return db
@@ -108,6 +108,106 @@ func TestSearchExcludesArchivedNotes(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestLiteralSearchFallbackHandlesTrigramBlindSpots(t *testing.T) {
+	db := setupTestDB(t)
+	oldDB := global.DB
+	global.DB = db
+	defer func() { global.DB = oldDB }()
+
+	notes := []models.NoteItem{
+		{
+			OriginalName: "Go 并发编程",
+			StorageID:    "literal_go",
+			Status:       "analyzed",
+			OcrText:      "Go channel 使用说明",
+		},
+		{
+			OriginalName: "Google 链接收藏",
+			StorageID:    "literal_google",
+			Status:       "analyzed",
+			OcrText:      "https://google.com",
+		},
+		{
+			OriginalName: "图工程方法",
+			StorageID:    "literal_graph",
+			Status:       "done",
+			OcrText:      "图工程是一种知识组织方法",
+		},
+	}
+	for i := range notes {
+		if err := db.Create(&notes[i]).Error; err != nil {
+			t.Fatalf("创建测试笔记失败: %v", err)
+		}
+	}
+
+	goScores := map[uint]float32{}
+	applyLiteralSearchFallback([]string{"Go"}, false, goScores)
+	if _, ok := goScores[notes[0].ID]; !ok {
+		t.Fatal("2 字符 ASCII 词 Go 应通过 literal fallback 命中")
+	}
+	if _, ok := goScores[notes[1].ID]; ok {
+		t.Fatal("Go 不应误命中 Google")
+	}
+
+	graphScores := map[uint]float32{}
+	applyLiteralSearchFallback([]string{"图工程"}, false, graphScores)
+	if _, ok := graphScores[notes[2].ID]; !ok {
+		t.Fatal("FTS 无结果时完整短实体应通过 literal fallback 命中")
+	}
+}
+
+func TestFastLiteralEntitySearchSkipsWeakBodyOnlyMatches(t *testing.T) {
+	db := setupTestDB(t)
+	oldDB := global.DB
+	global.DB = db
+	defer func() { global.DB = oldDB }()
+
+	strong := models.NoteItem{
+		OriginalName: "图工程实践",
+		StorageID:    "fast_literal_strong",
+		Status:       "analyzed",
+		AiSummary:    "图工程的设计与落地",
+		OcrText:      "图工程是一种知识组织方法",
+	}
+	weak := models.NoteItem{
+		OriginalName: "杂项记录",
+		StorageID:    "fast_literal_weak",
+		Status:       "analyzed",
+		OcrText:      "正文偶然提到图工程，但标题和摘要都无关",
+	}
+	if err := db.Create(&strong).Error; err != nil {
+		t.Fatalf("创建强命中笔记失败: %v", err)
+	}
+	if err := db.Create(&weak).Error; err != nil {
+		t.Fatalf("创建弱命中笔记失败: %v", err)
+	}
+	if err := db.Create(&models.NoteChunk{
+		NoteID: strong.ID, ChunkIndex: 0, Heading: "定义",
+		Content: "图工程用于组织和连接知识。",
+	}).Error; err != nil {
+		t.Fatalf("创建测试分片失败: %v", err)
+	}
+
+	results, chunks, ok := fastLiteralEntitySearch("图工程", 4)
+	if !ok {
+		t.Fatal("标题/摘要强字面命中应启用检索快车道")
+	}
+	if len(results) != 1 || results[0].ID != strong.ID {
+		t.Fatalf("快车道应只返回强命中笔记, got=%v", extractResultIDs(results))
+	}
+	if len(chunks[strong.ID]) == 0 {
+		t.Fatal("快车道应返回按查询排序的命中分片")
+	}
+}
+
+func extractResultIDs(results []SearchResult) []uint {
+	ids := make([]uint, 0, len(results))
+	for _, result := range results {
+		ids = append(ids, result.ID)
+	}
+	return ids
 }
 
 // TestGetTagsExcludesArchivedNotes 验证：标签统计不应计入归档笔记的标签

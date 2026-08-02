@@ -50,8 +50,8 @@ func (qr *QueryRewriter) Rewrite(query string, history []ConversationMessage, co
 		}
 	}
 
-	log.Printf("[QueryRewriter] 重写: %s -> %s, FocusDocs: %v",
-		query, result.RewrittenQuery, result.FocusDocuments)
+	log.Printf("[QueryRewriter] 重写完成: 原长度=%d, 新长度=%d, FocusDocs=%d",
+		len([]rune(query)), len([]rune(result.RewrittenQuery)), len(result.FocusDocuments))
 
 	return result
 }
@@ -76,8 +76,7 @@ func (qr *QueryRewriter) rewriteWithReference(query string, history []Conversati
 		if strings.Contains(query, refWord) {
 			// 替换第一个指代词
 			result.RewrittenQuery = strings.Replace(query, refWord, topic, 1)
-			log.Printf("[QueryRewriter] 指代词替换: %s -> %s (使用话题: %s)",
-				query, result.RewrittenQuery, topic)
+			log.Printf("[QueryRewriter] 完成指代词替换，话题长度=%d", len([]rune(topic)))
 			break
 		}
 	}

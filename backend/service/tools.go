@@ -59,7 +59,7 @@ func NewToolExecutor() *ToolExecutor {
 
 // Execute 执行工具调用（带权限检查）
 func (te *ToolExecutor) Execute(call ToolCall, confirmedTools []Tool) ToolResult {
-	log.Printf("[ToolExecutor] 执行工具: %s, 参数: %v", call.Tool, call.Parameters)
+	log.Printf("[ToolExecutor] 执行工具: %s, 参数字段: %s", call.Tool, summarizeParams(call.Parameters))
 
 	// 权限检查
 	var permResult PermissionResult
@@ -139,7 +139,28 @@ func (te *ToolExecutor) executeSearch(call ToolCall) ToolResult {
 		finalQueries = []string{cleanQuery}
 	}
 
-	log.Printf("[ToolExecutor] 检索查询: %v", finalQueries)
+	// 3. 对所有入口统一做清洗与受控同义词扩展。旧逻辑只有 RAG
+	// 兜底路径会扩展，Agent 主路径反而不会，导致两条检索链效果不一致。
+	normalizedQueries := make([]string, 0, len(finalQueries))
+	for _, q := range finalQueries {
+		cleaned := cleanQueryForSearch(q)
+		if cleaned == "" {
+			continue
+		}
+		normalizedQueries = append(normalizedQueries, cleaned)
+		if global.DB != nil {
+			normalizedQueries = append(normalizedQueries, QueryRewrite(cleaned)...)
+		}
+	}
+	finalQueries = uniqueStrings(normalizedQueries)
+	if len(finalQueries) > 6 {
+		finalQueries = finalQueries[:6]
+	}
+	if len(finalQueries) == 0 {
+		return ToolResult{Output: "检索查询为空"}
+	}
+
+	log.Printf("[ToolExecutor] 检索查询数量: %d", len(finalQueries))
 
 	// 使用分片级混合检索（限制为 4 个结果）
 	results, hitChunks, err := BatchHybridSearchWithChunks(finalQueries, 4)
@@ -191,9 +212,17 @@ func (te *ToolExecutor) executeSummarize(call ToolCall) ToolResult {
 		"要求：\n1. 结构清晰，使用 Markdown 格式\n2. 提炼关键信息，避免冗长\n3. 如有多个文档，合并相关内容\n\n" +
 		"【文档内容】开始：\n" + context + "\n【文档内容】结束"
 
-	summary, err := pkg.AskAI([]map[string]string{
-		{"role": "user", "content": "请总结以上文档的核心要点"},
-	}, systemPrompt)
+	request, _ := call.Parameters["query"].(string)
+	if request == "" {
+		request, _ = call.Parameters["prompt"].(string)
+	}
+	if request == "" {
+		request = "请总结以上文档的核心要点"
+	}
+
+	summary, err := pkg.AskAIWithConfig([]map[string]string{
+		{"role": "user", "content": request},
+	}, systemPrompt, 4096)
 
 	if err != nil {
 		return ToolResult{Output: "总结失败: " + err.Error()}
@@ -232,9 +261,17 @@ func (te *ToolExecutor) executeCompare(call ToolCall) ToolResult {
 		"要求：\n1. 找出相同点和不同点\n2. 使用表格或列表展示对比结果\n3. 突出关键差异\n\n" +
 		"【文档内容】开始：\n" + context + "\n【文档内容】结束"
 
-	compareResult, err := pkg.AskAI([]map[string]string{
-		{"role": "user", "content": "请对比分析以上文档的异同"},
-	}, systemPrompt)
+	request, _ := call.Parameters["query"].(string)
+	if request == "" {
+		request, _ = call.Parameters["prompt"].(string)
+	}
+	if request == "" {
+		request = "请对比分析以上文档的异同"
+	}
+
+	compareResult, err := pkg.AskAIWithConfig([]map[string]string{
+		{"role": "user", "content": request},
+	}, systemPrompt, 8192)
 
 	if err != nil {
 		return ToolResult{Output: "对比分析失败: " + err.Error()}
@@ -278,9 +315,9 @@ func (te *ToolExecutor) executeGenerate(call ToolCall) ToolResult {
 		systemPrompt += "【参考内容】开始：\n" + context + "\n【参考内容】结束\n"
 	}
 
-	generated, err := pkg.AskAI([]map[string]string{
+	generated, err := pkg.AskAIWithConfig([]map[string]string{
 		{"role": "user", "content": prompt},
-	}, systemPrompt)
+	}, systemPrompt, 8192)
 
 	if err != nil {
 		return ToolResult{Output: "生成失败: " + err.Error()}

@@ -32,16 +32,16 @@ func TestIntentAnalyzer(t *testing.T) {
 			expected: IntentSummarize,
 		},
 		{
-			name:     "追问-指代词",
-			query:    "它的作者是谁",
+			name:  "追问-指代词",
+			query: "它的作者是谁",
 			history: []ConversationMessage{
 				{Role: "assistant", Content: "找到了关于Go语言的笔记", Timestamp: time.Now()},
 			},
 			expected: IntentFollowUp,
 		},
 		{
-			name:     "追问-继续",
-			query:    "继续",
+			name:  "追问-继续",
+			query: "继续",
 			history: []ConversationMessage{
 				{Role: "assistant", Content: "关于Go语言...", Timestamp: time.Now()},
 			},
@@ -54,16 +54,16 @@ func TestIntentAnalyzer(t *testing.T) {
 			expected: IntentMultiStep,
 		},
 		{
-			name:     "切换话题",
-			query:    "换个话题，说说Java",
+			name:  "切换话题",
+			query: "换个话题，说说Java",
 			history: []ConversationMessage{
 				{Role: "assistant", Content: "正在讨论Go...", Timestamp: time.Now()},
 			},
 			expected: IntentSwitch,
 		},
 		{
-			name:     "澄清请求",
-			query:    "详细说说这个概念",
+			name:  "澄清请求",
+			query: "详细说说这个概念",
 			history: []ConversationMessage{
 				{Role: "assistant", Content: "这是一个概念...", Timestamp: time.Now()},
 			},
@@ -343,8 +343,8 @@ func TestLLMError(t *testing.T) {
 
 	t.Run("MaxTokens错误", func(t *testing.T) {
 		err := &pkg.LLMError{
-			Type:          pkg.ErrorMaxTokens,
-			Message:       "输出截断",
+			Type:           pkg.ErrorMaxTokens,
+			Message:        "输出截断",
 			PartialContent: "部分内容...",
 		}
 
@@ -403,33 +403,33 @@ func TestFollowUpScenarios(t *testing.T) {
 	}
 
 	tests := []struct {
-		name               string
-		query              string
-		expectedIntent     IntentType
+		name                string
+		query               string
+		expectedIntent      IntentType
 		shouldTriggerSearch bool // 是否应触发新检索
 	}{
 		{
-			name:               "操作指令-表格化",
-			query:              "表格化列出核心信息",
-			expectedIntent:     IntentFollowUp,
+			name:                "操作指令-表格化",
+			query:               "表格化列出核心信息",
+			expectedIntent:      IntentFollowUp,
 			shouldTriggerSearch: false, // 不应触发新检索！
 		},
 		{
-			name:               "操作指令-整理",
-			query:              "整理成列表",
-			expectedIntent:     IntentFollowUp,
+			name:                "操作指令-整理",
+			query:               "整理成列表",
+			expectedIntent:      IntentFollowUp,
 			shouldTriggerSearch: false,
 		},
 		{
-			name:               "指代追问",
-			query:              "它的作者是谁",
-			expectedIntent:     IntentFollowUp,
+			name:                "指代追问",
+			query:               "它的作者是谁",
+			expectedIntent:      IntentFollowUp,
 			shouldTriggerSearch: false,
 		},
 		{
-			name:               "澄清请求",
-			query:              "详细说说第一个",
-			expectedIntent:     IntentFollowUp,
+			name:                "澄清请求",
+			query:               "详细说说第一个",
+			expectedIntent:      IntentFollowUp,
 			shouldTriggerSearch: false,
 		},
 	}
@@ -504,4 +504,68 @@ func TestAgentFollowUpNoSearch(t *testing.T) {
 	// - mock global.DB 返回文档内容
 	// - mock pkg.AskAI 返回固定响应
 	// - 验证 state.ActiveToolCalls 为 nil 或不含 ToolSearch
+}
+
+func TestCleanQueryForSearch_RemovesQuestionScaffold(t *testing.T) {
+	tests := []struct {
+		query    string
+		expected string
+	}{
+		{query: "图工程是什么", expected: "图工程"},
+		{query: "请问图工程是什么？", expected: "图工程"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.query, func(t *testing.T) {
+			got := strings.ReplaceAll(cleanQueryForSearch(tt.query), " ", "")
+			if got != tt.expected {
+				t.Fatalf("cleanQueryForSearch(%q) expected %q, got %q", tt.query, tt.expected, got)
+			}
+		})
+	}
+}
+
+func TestBuildMessagesForLLMSkipsEmptyQuery(t *testing.T) {
+	state := NewQueryState(1, []ConversationMessage{
+		{Role: "user", Content: "图工程是什么"},
+		{Role: "user", Content: "[工具执行结果]\n检索到 1 篇相关文档"},
+	}, &SessionContext{})
+
+	messages := buildMessagesForLLM(state, "")
+	if len(messages) != 2 {
+		t.Fatalf("expected 2 messages without an empty user message, got %d", len(messages))
+	}
+	for _, msg := range messages {
+		if msg.Role == "user" && strings.TrimSpace(msg.Content) == "" {
+			t.Fatal("buildMessagesForLLM appended an empty user message")
+		}
+	}
+}
+
+func TestShouldReflectOnConversation(t *testing.T) {
+	if shouldReflectOnConversation("图工程是什么") {
+		t.Fatal("ordinary knowledge query must not update long-term profile")
+	}
+	if !shouldReflectOnConversation("以后请都用简洁的中文回答") {
+		t.Fatal("explicit durable preference should update long-term profile")
+	}
+}
+
+func TestContainsLiteralTermShortASCIIUsesWordBoundaries(t *testing.T) {
+	if !containsLiteralTerm("Go language notes", "Go") {
+		t.Fatal("expected standalone Go to match")
+	}
+	if containsLiteralTerm("Test Link: Google", "Go") {
+		t.Fatal("short ASCII term Go must not match inside Google")
+	}
+	if !containsLiteralTerm("关于图工程的介绍", "图工程") {
+		t.Fatal("Chinese literal term should use substring matching")
+	}
+}
+
+func TestIsPromptTooLongRecognizesStructuredLLMError(t *testing.T) {
+	err := &pkg.LLMError{Type: pkg.ErrorPromptTooLong, Message: "request exceeds context"}
+	if !isPromptTooLong(err) {
+		t.Fatal("structured prompt-too-long error should enter compact recovery")
+	}
 }

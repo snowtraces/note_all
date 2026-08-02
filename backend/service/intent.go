@@ -15,24 +15,24 @@ import (
 type IntentType string
 
 const (
-	IntentNewTopic   IntentType = "new_topic"    // 新话题
-	IntentFollowUp   IntentType = "follow_up"    // 追问（需上下文）
-	IntentClarify    IntentType = "clarify"      // 澄清请求
-	IntentSwitch     IntentType = "switch"       // 切换话题
-	IntentMultiStep  IntentType = "multi_step"   // 多步任务
-	IntentSearch     IntentType = "search"       // 检索
-	IntentSummarize  IntentType = "summarize"    // 总结
-	IntentCompare    IntentType = "compare"      // 对比分析
-	IntentGenerate   IntentType = "generate"     // 生成内容
-	IntentRecord     IntentType = "record"       // 记录/备忘
-	IntentFreeChat   IntentType = "free_chat"    // 随意闲聊/日常招呼
+	IntentNewTopic  IntentType = "new_topic"  // 新话题
+	IntentFollowUp  IntentType = "follow_up"  // 追问（需上下文）
+	IntentClarify   IntentType = "clarify"    // 澄清请求
+	IntentSwitch    IntentType = "switch"     // 切换话题
+	IntentMultiStep IntentType = "multi_step" // 多步任务
+	IntentSearch    IntentType = "search"     // 检索
+	IntentSummarize IntentType = "summarize"  // 总结
+	IntentCompare   IntentType = "compare"    // 对比分析
+	IntentGenerate  IntentType = "generate"   // 生成内容
+	IntentRecord    IntentType = "record"     // 记录/备忘
+	IntentFreeChat  IntentType = "free_chat"  // 随意闲聊/日常招呼
 )
 
 // IntentResult 意图分析结果
 type IntentResult struct {
 	Type       IntentType
-	Reference  string     // 指代对象（如"它"、"上面那个"）
-	SubTasks   []SubTask  // 多步任务拆解
+	Reference  string    // 指代对象（如"它"、"上面那个"）
+	SubTasks   []SubTask // 多步任务拆解
 	Confidence float32
 }
 
@@ -167,7 +167,8 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 	}
 
 	if !isStrongAction && len(history) > 0 {
-		if ContainsReference(query) {
+		if ContainsReference(query) &&
+			(ia.isPureFollowUp(query) || IsRelatedToHistory(query, history)) {
 			return IntentResult{
 				Type:       IntentFollowUp,
 				Reference:  ExtractReference(query),
@@ -188,9 +189,11 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 			}
 		}
 
-		// 优先级 4: 澄清请求
+		// 优先级 4: 澄清请求。包含“具体/解释”等词不代表一定在追问，
+		// 还必须与最近话题相关，或本身就是无法独立理解的纯承接语句。
 		for _, marker := range clarifyMarkers {
-			if strings.Contains(query, marker) {
+			if strings.Contains(query, marker) &&
+				(ia.isPureFollowUp(query) || IsRelatedToHistory(query, history)) {
 				return IntentResult{
 					Type:       IntentClarify,
 					Confidence: 0.75,
@@ -198,8 +201,12 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 			}
 		}
 
-		// 优先级 5: 简短追问（可能是追问）
-		if len(query) < 20 && ia.isLikelyFollowUp(query) {
+		// 优先级 5: 简短追问。必须同时满足“追问型表达”以及
+		// “纯承接语句 / 与上下文相关”之一，避免把“图工程是什么”
+		// 这类包含独立实体的新问题误挂到旧文档上。
+		if len([]rune(query)) < 20 &&
+			ia.isLikelyFollowUp(query) &&
+			(ia.isPureFollowUp(query) || IsRelatedToHistory(query, history)) {
 			return IntentResult{
 				Type:       IntentFollowUp,
 				Confidence: 0.6,
@@ -207,7 +214,17 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 		}
 	}
 
-	// 优先级 6: 混合意图检测（Jieba 分词 + 关键词）
+	// 优先级 5.5: 身份/问候类问题必须直接对话，不能被后面的
+	// “X 是什么”知识问句规则误送进知识库检索。
+	if ia.isDirectFreeChat(query) {
+		return IntentResult{
+			Type:       IntentFreeChat,
+			Confidence: 0.95,
+		}
+	}
+
+	// 显式操作词（总结、对比、生成、检索等）优先于一般疑问句。
+	// 例如“React 和 Vue 有什么不同？”应识别为 compare，而不是 search。
 	basicIntent, confidence := ia.detectWithJieba(query)
 	if confidence >= 0.8 {
 		return IntentResult{
@@ -216,7 +233,28 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 		}
 	}
 
-	// 优先级 7: LLM 意图识别（兜底）
+	// 优先级 5.6: 可独立回答的知识型问句默认需要检索知识库。
+	// 该规则放在上下文追问判定之后，既保留真正的追问，也保证
+	// “X 是什么/为什么/如何”等带明确实体的问题不会依赖 LLM 随机分类。
+	if ia.isKnowledgeQuestion(query) {
+		return IntentResult{
+			Type:       IntentSearch,
+			Confidence: 0.88,
+		}
+	}
+
+	// 优先级 5.7: 裸实体查询直接进入知识库检索。
+	// “图工程”“Go”“vector database” 这类输入本身已经是明确检索目标，
+	// 无需额外等待一次 LLM 意图识别。
+	if ia.isBareEntityLookup(query) &&
+		(len(history) == 0 || !IsRelatedToHistory(query, history)) {
+		return IntentResult{
+			Type:       IntentSearch,
+			Confidence: 0.82,
+		}
+	}
+
+	// 优先级 6: LLM 意图识别（只处理规则无法稳定判断的模糊表达）
 	log.Printf("[IntentAnalyzer] 低置信度意图，触发 LLM 识别...")
 	llmIntent := ia.analyzeWithLLM(query, history)
 	return llmIntent
@@ -312,11 +350,11 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 	}
 
 	fullQuery := fmt.Sprintf(prompt, historyContext, query)
-	
+
 	// 调用 LLM
-	response, err := pkg.AskAI([]map[string]string{
+	response, err := pkg.AskAIWithConfig([]map[string]string{
 		{"role": "user", "content": fullQuery},
-	}, "你是一个精准的语义分析助手。")
+	}, "你是一个精准的语义分析助手。", 512)
 
 	if err != nil {
 		log.Printf("[IntentAnalyzer] LLM 识别失败: %v", err)
@@ -329,7 +367,7 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 		Confidence float32   `json:"confidence"`
 		SubTasks   []SubTask `json:"sub_tasks"`
 	}
-	
+
 	// 寻找 JSON 块
 	re := regexp.MustCompile(`(?s)\{.*\}`)
 	jsonStr := re.FindString(response)
@@ -437,7 +475,7 @@ func (ia *IntentAnalyzer) parseMultiStep(query string) []SubTask {
 	}
 
 	log.Printf("[IntentAnalyzer] 多步任务解析: %s -> %d 个子任务", query, len(tasks))
-	
+
 	// 如果正则解析得到的子任务太少或太简单，尝试 LLM 解析
 	if len(tasks) <= 1 && len([]rune(query)) > 15 {
 		llmResult := ia.analyzeWithLLM(query, nil)
@@ -553,6 +591,144 @@ func (ia *IntentAnalyzer) isLikelyFollowUp(query string) bool {
 	return false
 }
 
+// isPureFollowUp 判断查询是否只能依赖上文才能理解。
+// 纯承接语句可以直接沿用上下文；一旦包含独立实体，则仍需通过
+// IsRelatedToHistory 证明与当前话题相关。
+func (ia *IntentAnalyzer) isPureFollowUp(query string) bool {
+	return isPureFollowUpQuery(query)
+}
+
+func isPureFollowUpQuery(query string) bool {
+	normalized := strings.TrimSpace(strings.ToLower(query))
+	normalized = strings.Trim(normalized, " \t\r\n，。！？!?；;：:")
+
+	purePhrases := []string{
+		"继续", "继续说", "接着说", "展开", "详细说", "具体说说",
+		"为什么", "为什么呢", "是什么", "什么意思", "怎么", "如何",
+		"有哪些", "还有呢", "还有吗", "呢", "可以吗", "能吗", "是否",
+	}
+	for _, phrase := range purePhrases {
+		if normalized == phrase {
+			return true
+		}
+	}
+
+	if ContainsReference(normalized) && !hasIndependentSubject(normalized) {
+		return true
+	}
+	return false
+}
+
+// hasIndependentSubject 检查追问表达中是否仍携带一个可独立检索的主题实体。
+// “它的作者是谁”没有独立主题；“这个图工程是什么”包含“图工程”。
+func hasIndependentSubject(query string) bool {
+	residual := strings.ToLower(query)
+	for _, token := range append(append([]string{}, referenceWords...), []string{
+		"是什么", "什么是", "为什么", "怎么", "如何", "有哪些", "什么意思",
+		"能否", "是否", "可以吗", "吗", "呢", "的", "是", "请问",
+		"作者", "特点", "作用", "内容", "优点", "缺点", "区别", "联系",
+		"回事", "事情", "回事情", "那", "这", "谁",
+	}...) {
+		residual = strings.ReplaceAll(residual, token, "")
+	}
+	residual = strings.Trim(residual, " \t\r\n，。！？!?；;：:、")
+	if residual == "" {
+		return false
+	}
+
+	jieba := synonym.GetJieba()
+	if jieba == nil {
+		return wordEntityRegexp.MatchString(residual)
+	}
+	for _, tagged := range jieba.Tag(residual) {
+		parts := strings.SplitN(tagged, "/", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		word := strings.TrimSpace(parts[0])
+		pos := parts[1]
+		if len([]rune(word)) >= 2 &&
+			wordEntityRegexp.MatchString(word) &&
+			(strings.HasPrefix(pos, "n") || strings.HasPrefix(pos, "v") || pos == "eng") {
+			return true
+		}
+	}
+	return false
+}
+
+// isKnowledgeQuestion 判断查询是否是带有明确主题的独立知识问句。
+func (ia *IntentAnalyzer) isKnowledgeQuestion(query string) bool {
+	normalized := strings.TrimSpace(strings.ToLower(query))
+	if normalized == "" || ia.isPureFollowUp(normalized) {
+		return false
+	}
+
+	markers := []string{
+		"是什么", "什么是", "为什么", "如何", "怎么", "有哪些",
+		"什么意思", "是否", "能否", "吗", "？", "?",
+		"what is", "what are", "why", "how to", "how does",
+	}
+	for _, marker := range markers {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+// isBareEntityLookup 判断输入是否已经是一个可独立检索的实体或主题词。
+// 规则刻意保守：带动作、对话人称或句末问法的输入交给已有规则/LLM，
+// 这里只消除明确裸实体上的一次意图模型调用。
+func (ia *IntentAnalyzer) isBareEntityLookup(query string) bool {
+	normalized := strings.TrimSpace(strings.ToLower(query))
+	runeCount := len([]rune(normalized))
+	if runeCount < 2 || runeCount > 32 ||
+		strings.ContainsAny(normalized, "\r\n，。！？!?；;：:、") ||
+		ia.isPureFollowUp(normalized) {
+		return false
+	}
+
+	blockedMarkers := []string{
+		"我", "你", "您", "他", "她", "它", "我们", "他们",
+		"请", "帮", "想要", "觉得", "认为", "今天", "明天", "昨天",
+		"你好", "谢谢", "感谢", "查找", "搜索", "检索", "找一下", "查一下",
+		"总结", "归纳", "对比", "比较", "生成", "创作", "写一", "保存", "记录", "备忘",
+		"整理", "列表", "表格",
+	}
+	for _, marker := range blockedMarkers {
+		if strings.Contains(normalized, marker) {
+			return false
+		}
+	}
+
+	// 英文主题允许少量空格（如 vector database），自然语言长句仍回退 LLM。
+	if fields := strings.Fields(normalized); len(fields) > 4 {
+		return false
+	}
+	return hasIndependentSubject(normalized)
+}
+
+func (ia *IntentAnalyzer) isDirectFreeChat(query string) bool {
+	normalized := strings.TrimSpace(strings.ToLower(query))
+	markers := []string{
+		"你是谁", "你叫什么", "你的名字", "你的中文名", "你是什么模型",
+		"介绍一下你自己", "自我介绍", "who are you", "what is your name",
+	}
+	for _, marker := range markers {
+		if strings.Contains(normalized, marker) {
+			return true
+		}
+	}
+
+	greetings := []string{"你好", "您好", "哈喽", "hello", "hi", "谢谢", "感谢"}
+	for _, greeting := range greetings {
+		if normalized == greeting || normalized == greeting+"！" || normalized == greeting+"!" {
+			return true
+		}
+	}
+	return false
+}
+
 // IsRelatedToHistory 检查当前提问与历史对话是否存在关联，为防前文严重覆盖/污染提供智能校验判定
 func IsRelatedToHistory(query string, history []ConversationMessage) bool {
 	if len(history) == 0 {
@@ -561,8 +737,9 @@ func IsRelatedToHistory(query string, history []ConversationMessage) bool {
 
 	query = strings.ToLower(strings.TrimSpace(query))
 
-	// 1. 如果包含指代词，一定有关联
-	if ContainsReference(query) {
+	// 1. 只有不携带独立实体的纯指代/承接句，才可直接判定有关联。
+	// “这个图工程是什么”仍需继续做实体交叉校验。
+	if isPureFollowUpQuery(query) {
 		return true
 	}
 
@@ -585,7 +762,7 @@ func IsRelatedToHistory(query string, history []ConversationMessage) bool {
 		// 降级策略：如果分词不可用，直接通过简单的子串包含判断（忽略常见停用词）
 		lastMsg := history[len(history)-1]
 		lastContent := strings.ToLower(lastMsg.Content)
-		
+
 		words := strings.Fields(query)
 		for _, w := range words {
 			if len(w) > 3 && strings.Contains(lastContent, w) {
@@ -624,7 +801,6 @@ func IsRelatedToHistory(query string, history []ConversationMessage) bool {
 
 	// 分词历史文本并检测交集
 	historyWords := jieba.Cut(historyText.String(), true)
-	log.Printf("[DEBUG] query=%q, queryWords=%v, queryWordMap=%v, historyWords=%v", query, queryWords, queryWordMap, historyWords)
 	for _, w := range historyWords {
 		w = strings.TrimSpace(strings.ToLower(w))
 		if queryWordMap[w] {

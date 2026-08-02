@@ -39,7 +39,7 @@ func RewriteQuery(query string) []string {
 	segments := jieba.Cut(query, true)
 	posTags := jieba.Tag(query)
 
-	log.Printf("[Synonym] Query: %s, Segments: %v, Pos: %v", query, segments, posTags)
+	log.Printf("[Synonym] 查询长度=%d, 分词数=%d, 词性数=%d", len([]rune(query)), len(segments), len(posTags))
 
 	// 2. 构建词性映射
 	posMap := make(map[string]string)
@@ -129,7 +129,7 @@ func RewriteQuery(query string) []string {
 		}
 	}
 
-	log.Printf("[Synonym] Expanded queries (optimized): %v", finalResults)
+	log.Printf("[Synonym] 生成扩展查询: %d 个", len(finalResults))
 	return unique(finalResults)
 }
 

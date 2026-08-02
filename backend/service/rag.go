@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -172,9 +173,10 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 
 				global.DB.Raw(vecSQL, queryBlob).Scan(&vecResults)
 				// 聚合分片分数到文档级（取最高分）
+				vectorThreshold := vectorAcceptanceThreshold(queries[0])
 				for _, r := range vecResults {
 					score := float32(1.0 - float64(r.Distance)/2.0)
-					if score > 0.78 {
+					if score > vectorThreshold {
 						// 文档分数取所有分片中的最高分
 						if existing, ok := vectorScores[r.NoteID]; !ok || score > existing {
 							vectorScores[r.NoteID] = score
@@ -236,7 +238,7 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 		allFtsTerms = uniqueStrings(allFtsTerms)
 		ftsQuery := strings.Join(allFtsTerms, " OR ")
 
-		log.Printf("[RAG] FTS Query: %s", ftsQuery)
+		log.Printf("[RAG] FTS 检索词数量: %d", len(allFtsTerms))
 
 		var ftsResults []struct {
 			ID    uint
@@ -249,6 +251,7 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 			}
 		}
 	}
+	applyLiteralSearchFallback(ftsQueries, onlyWiki, ftsScores)
 
 	// 3. Tag 检索 (合并所有 queries 的扩展词)
 	allTags := make([]string, 0)
@@ -304,7 +307,10 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 
 	// 5. 获取笔记详情
 	var notes []models.NoteItem
-	dbQuery := global.DB.Where("id IN ? AND deleted_at IS NULL AND is_archived = ?", ids, false)
+	dbQuery := global.DB.Where(
+		"id IN ? AND deleted_at IS NULL AND status IN ? AND is_archived = ?",
+		ids, []string{"analyzed", "done"}, false,
+	)
 	if onlyWiki {
 		dbQuery = dbQuery.Where("is_wiki = ?", true)
 	}
@@ -346,7 +352,7 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 	})
 
 	total := int64(len(results))
-	
+
 	offset := (page - 1) * pageSize
 	if offset < 0 {
 		offset = 0
@@ -358,7 +364,7 @@ func BatchHybridSearch(queries []string, page int, pageSize int, onlyWiki bool) 
 	if end > int(total) {
 		end = int(total)
 	}
-	
+
 	results = results[offset:end]
 
 	return results, total, nil
@@ -448,7 +454,7 @@ func IntentDetection(query string) string {
 // QueryRewrite 扩展查询意图
 func QueryRewrite(query string) []string {
 	synonyms := synonym.RewriteQuery(query)
-	log.Printf("[QueryRewrite] Final: %s -> %v", query, synonyms)
+	log.Printf("[QueryRewrite] 查询长度=%d, 扩展数=%d", len([]rune(query)), len(synonyms))
 	return uniqueStrings(synonyms)
 }
 
@@ -710,6 +716,16 @@ func RAGAskWithHistory(query string, history []ConversationMessage) (string, []S
 
 // BatchHybridSearchWithChunks 分片级混合检索，返回文档结果和命中的分片
 func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, map[uint][]ChunkSearchResult, error) {
+	// 裸实体若已在标题、标签或摘要中精确命中，直接返回字面结果。
+	// 这条快车道避免等待 Embedding 网络调用；仅正文弱命中仍继续走
+	// 向量 + FTS + 标签混合检索，以保留语义召回能力。
+	if len(queries) > 0 {
+		if results, chunks, ok := fastLiteralEntitySearch(queries[0], limit); ok {
+			log.Printf("[BatchHybridSearchWithChunks] 裸实体精确命中，跳过向量检索: results=%d", len(results))
+			return results, chunks, nil
+		}
+	}
+
 	// 1. 分片级向量检索
 	vectorScores := make(map[uint]float32)
 	hitChunks := make(map[uint][]ChunkSearchResult)
@@ -737,9 +753,10 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 					WHERE n.deleted_at IS NULL AND n.status IN ('analyzed', 'done') AND n.is_archived = 0
 					ORDER BY v.distance ASC
 				`, queryBlob).Scan(&vecResults)
+				vectorThreshold := vectorAcceptanceThreshold(queries[0])
 				for _, r := range vecResults {
 					score := float32(1.0 - float64(r.Distance)/2.0)
-					if score > 0.78 {
+					if score > vectorThreshold {
 						hitChunks[r.NoteID] = append(hitChunks[r.NoteID], ChunkSearchResult{
 							ChunkID:    r.ChunkID,
 							NoteID:     r.NoteID,
@@ -806,6 +823,7 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 			}
 		}
 	}
+	applyLiteralSearchFallback(ftsQueries, false, ftsScores)
 
 	// 3. Tag 检索
 	allTags := make([]string, 0)
@@ -856,7 +874,10 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 
 	// 5. 获取笔记详情
 	var notes []models.NoteItem
-	global.DB.Where("id IN ? AND deleted_at IS NULL AND is_archived = ?", ids, false).Find(&notes)
+	global.DB.Where(
+		"id IN ? AND deleted_at IS NULL AND status IN ? AND is_archived = ?",
+		ids, []string{"analyzed", "done"}, false,
+	).Find(&notes)
 
 	// 6. 计算评分
 	results := make([]SearchResult, 0)
@@ -897,4 +918,196 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 	}
 
 	return results, hitChunks, nil
+}
+
+func fastLiteralEntitySearch(query string, limit int) ([]SearchResult, map[uint][]ChunkSearchResult, bool) {
+	if global.DB == nil || limit <= 0 || !NewIntentAnalyzer().isBareEntityLookup(query) {
+		return nil, nil, false
+	}
+
+	literalScores := make(map[uint]float32)
+	applyLiteralSearchFallback([]string{query}, false, literalScores)
+	if len(literalScores) == 0 {
+		return nil, nil, false
+	}
+
+	// 只有标题、标签或摘要中的强字面命中才走快车道；正文弱命中继续
+	// 完整混合检索，避免跳过可能更相关的语义结果。
+	ids := make([]uint, 0, len(literalScores))
+	for id, score := range literalScores {
+		if score >= 3 {
+			ids = append(ids, id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil, false
+	}
+
+	var notes []models.NoteItem
+	if err := global.DB.Where(
+		"id IN ? AND deleted_at IS NULL AND status IN ? AND is_archived = ?",
+		ids, []string{"analyzed", "done"}, false,
+	).Find(&notes).Error; err != nil {
+		return nil, nil, false
+	}
+
+	results := make([]SearchResult, 0, len(notes))
+	for _, note := range notes {
+		results = append(results, SearchResult{
+			NoteItem: note,
+			Score:    literalScores[note.ID],
+			FtsScore: literalScores[note.ID],
+		})
+	}
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Score == results[j].Score {
+			return results[i].UpdatedAt.After(results[j].UpdatedAt)
+		}
+		return results[i].Score > results[j].Score
+	})
+	if len(results) > limit {
+		results = results[:limit]
+	}
+
+	hitChunks := make(map[uint][]ChunkSearchResult)
+	for _, result := range results {
+		var chunks []models.NoteChunk
+		if err := global.DB.Where("note_id = ?", result.ID).
+			Order("chunk_index").Find(&chunks).Error; err != nil {
+			continue
+		}
+		if ranked := rankDocumentChunks(chunks, query); len(ranked) > 0 {
+			hitChunks[result.ID] = ranked
+		}
+	}
+	return results, hitChunks, len(results) > 0
+}
+
+// vectorAcceptanceThreshold 对短实体查询使用更严格的纯向量门槛。
+// 短词很容易在向量空间中与不相关文档产生“看似相近”的高分，
+// 例如历史数据中 “Go” 曾召回 A 股投资建议。字面命中由下方
+// literal fallback 保证，因此可以安全收紧短实体的向量阈值。
+func vectorAcceptanceThreshold(query string) float32 {
+	normalized := strings.TrimSpace(query)
+	runeCount := len([]rune(normalized))
+	if runeCount > 0 && runeCount <= 12 &&
+		!strings.ContainsAny(normalized, " \t\r\n，。！？!?；;") {
+		return 0.84
+	}
+	return 0.78
+}
+
+// applyLiteralSearchFallback 弥补 FTS5 trigram 对 1-2 字符词无召回的结构性限制。
+// 只对短核心词，或 FTS 完全无结果时的完整短句执行受限 LIKE 扫描。
+func applyLiteralSearchFallback(queries []string, onlyWiki bool, scores map[uint]float32) {
+	if global.DB == nil || len(queries) == 0 {
+		return
+	}
+
+	terms := make([]string, 0)
+	jieba := synonym.GetJieba()
+	for _, query := range queries {
+		query = strings.TrimSpace(strings.ReplaceAll(query, "\"", ""))
+		if query == "" || strings.HasPrefix(query, "#") {
+			continue
+		}
+		queryRunes := len([]rune(query))
+		if queryRunes >= 2 && (queryRunes < 3 || len(scores) == 0) {
+			terms = append(terms, query)
+		}
+		if jieba != nil {
+			for _, segment := range jieba.Cut(query, true) {
+				segment = strings.TrimSpace(segment)
+				if len([]rune(segment)) == 2 && !isStopWord(segment) {
+					terms = append(terms, segment)
+				}
+			}
+		}
+	}
+	terms = uniqueStrings(terms)
+	if len(terms) > 6 {
+		terms = terms[:6]
+	}
+
+	type literalHit struct {
+		ID           uint
+		OriginalName string
+		AiTitle      string
+		AiTags       string
+		AiSummary    string
+		OcrText      string
+	}
+	for _, term := range terms {
+		pattern := "%" + escapeLikePattern(term) + "%"
+		sql := `
+			SELECT id, original_name, ai_title, ai_tags, ai_summary, ocr_text
+			FROM note_items
+			WHERE deleted_at IS NULL
+			  AND status IN ('analyzed', 'done')
+			  AND is_archived = 0
+			  AND (
+				original_name LIKE ? ESCAPE '\' OR ai_title LIKE ? ESCAPE '\' OR
+				ai_tags LIKE ? ESCAPE '\' OR ai_summary LIKE ? ESCAPE '\' OR
+				ocr_text LIKE ? ESCAPE '\'
+			  )`
+		args := []interface{}{
+			pattern, pattern, pattern, pattern, pattern,
+		}
+		if onlyWiki {
+			sql += " AND is_wiki = 1"
+		}
+		sql += " ORDER BY updated_at DESC LIMIT 100"
+
+		var hits []literalHit
+		global.DB.Raw(sql, args...).Scan(&hits)
+		for _, hit := range hits {
+			score := float32(0)
+			if containsLiteralTerm(hit.OriginalName, term) ||
+				containsLiteralTerm(hit.AiTitle, term) ||
+				containsLiteralTerm(hit.AiTags, term) {
+				score = 4
+			} else if containsLiteralTerm(hit.AiSummary, term) {
+				score = 3
+			} else if containsLiteralTerm(hit.OcrText, term) {
+				score = 1.5
+			}
+			if score == 0 {
+				continue
+			}
+			if existing, ok := scores[hit.ID]; !ok || score > existing {
+				scores[hit.ID] = score
+			}
+		}
+	}
+}
+
+func containsLiteralTerm(text string, term string) bool {
+	if text == "" || term == "" {
+		return false
+	}
+	if !isASCIIWord(term) {
+		return strings.Contains(strings.ToLower(text), strings.ToLower(term))
+	}
+
+	pattern := `(?i)(^|[^\p{L}\p{N}_])` + regexp.QuoteMeta(term) + `($|[^\p{L}\p{N}_])`
+	return regexp.MustCompile(pattern).FindStringIndex(text) != nil
+}
+
+func isASCIIWord(value string) bool {
+	if value == "" {
+		return false
+	}
+	for _, r := range value {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func escapeLikePattern(value string) string {
+	value = strings.ReplaceAll(value, `\`, `\\`)
+	value = strings.ReplaceAll(value, `%`, `\%`)
+	value = strings.ReplaceAll(value, `_`, `\_`)
+	return value
 }

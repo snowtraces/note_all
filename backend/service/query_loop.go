@@ -35,34 +35,36 @@ const (
 
 // QueryState Query Loop 跨轮状态
 type QueryState struct {
-	SessionID            uint                   // 会话 ID
-	Messages             []ConversationMessage  // 对话历史
-	Context              *SessionContext        // 会话上下文
-	TurnCount            int                    // 当前轮次计数
-	RecoveryCount        int                    // 错误恢复计数
-	HasAttemptedCompact  bool                   // 是否已尝试 compact
-	HasAttemptedRecovery bool                   // 是否已尝试恢复
-	LastStopReason       StopReason             // 上次停止原因
-	ActiveToolCalls      []ToolCall             // 待执行工具调用
-	LastOutput           string                 // 上次输出（用于续写）
-	ToolResults          []ToolResult           // 累积的工具结果（含文档数据）
-	ExecutedCalls        []ToolCall             // 已执行的工具调用记录（用于去重）
+	SessionID             uint                  // 会话 ID
+	Messages              []ConversationMessage // 对话历史
+	Context               *SessionContext       // 会话上下文
+	TurnCount             int                   // 当前轮次计数
+	RecoveryCount         int                   // 错误恢复计数
+	HasAttemptedCompact   bool                  // 是否已尝试 compact
+	HasAttemptedRecovery  bool                  // 是否已尝试恢复
+	LastStopReason        StopReason            // 上次停止原因
+	ActiveToolCalls       []ToolCall            // 待执行工具调用
+	LastOutput            string                // 上次输出（用于续写）
+	ToolResults           []ToolResult          // 累积的工具结果（含文档数据）
+	ExecutedCalls         []ToolCall            // 已执行的工具调用记录（用于去重）
+	PersistedMessageCount int                   // 本轮开始时已持久化的消息数量
 }
 
 // NewQueryState 创建初始状态
 func NewQueryState(sessionID uint, messages []ConversationMessage, context *SessionContext) *QueryState {
 	return &QueryState{
-		SessionID:            sessionID,
-		Messages:             messages,
-		Context:              context,
-		TurnCount:            0,
-		RecoveryCount:        0,
-		HasAttemptedCompact:  false,
-		HasAttemptedRecovery: false,
-		LastStopReason:       StopReasonNormal,
-		ActiveToolCalls:      nil,
-		LastOutput:           "",
-		ToolResults:          nil,
+		SessionID:             sessionID,
+		Messages:              messages,
+		Context:               context,
+		TurnCount:             0,
+		RecoveryCount:         0,
+		HasAttemptedCompact:   false,
+		HasAttemptedRecovery:  false,
+		LastStopReason:        StopReasonNormal,
+		ActiveToolCalls:       nil,
+		LastOutput:            "",
+		ToolResults:           nil,
+		PersistedMessageCount: len(messages),
 	}
 }
 
@@ -76,7 +78,7 @@ type QueryLoopResult struct {
 // QueryLoop 主循环入口
 func QueryLoop(state *QueryState, query string, systemPrompt string) QueryLoopResult {
 	log.Printf("[QueryLoop] ───── 轮次 %d ─────", state.TurnCount+1)
-	log.Printf("[QueryLoop] 输入: %q", query)
+	log.Printf("[QueryLoop] 新输入长度: %d", utf8.RuneCountInString(query))
 
 	// 1. 输入治理：检查 token 预算，决定是否需要 proactive compact
 	if shouldProactiveCompact(state) {
@@ -134,11 +136,11 @@ func QueryLoop(state *QueryState, query string, systemPrompt string) QueryLoopRe
 
 // LLMResult LLM 调用结果
 type LLMResult struct {
-	Output     string      // 输出文本
-	StopReason StopReason  // 停止原因
-	ToolCalls  []ToolCall  // 工具调用请求
-	Usage      TokenUsage  // Token 使用量
-	Error      error       // 错误信息
+	Output     string     // 输出文本
+	StopReason StopReason // 停止原因
+	ToolCalls  []ToolCall // 工具调用请求
+	Usage      TokenUsage // Token 使用量
+	Error      error      // 错误信息
 }
 
 // TokenUsage Token 使用统计
@@ -177,6 +179,13 @@ func performProactiveCompact(state *QueryState) bool {
 
 	state.HasAttemptedCompact = true
 
+	// 保留本轮尚未持久化的用户输入、Action 与工具结果。
+	pendingStart := state.PersistedMessageCount
+	if pendingStart < 0 || pendingStart > len(state.Messages) {
+		pendingStart = len(state.Messages)
+	}
+	pendingMessages := append([]ConversationMessage(nil), state.Messages[pendingStart:]...)
+
 	// 调用 session manager 的压缩方法
 	sm := NewSessionManager()
 	if err := sm.CompressHistory(state.SessionID); err != nil {
@@ -191,7 +200,8 @@ func performProactiveCompact(state *QueryState) bool {
 		return false
 	}
 
-	state.Messages = session.Messages
+	state.Messages = append(session.Messages, pendingMessages...)
+	state.PersistedMessageCount = len(session.Messages)
 	log.Printf("[QueryLoop] Proactive compact 成功，消息数: %d", len(state.Messages))
 	return true
 }
@@ -219,9 +229,15 @@ func performTruncate(state *QueryState) bool {
 func handleNormalStop(state *QueryState, llmResult LLMResult, query string) QueryLoopResult {
 	log.Printf("[QueryLoop] [完成] LLM 正常返回，轮次=%d", state.TurnCount+1)
 
+	output := llmResult.Output
+	if state.LastOutput != "" {
+		output = state.LastOutput + output
+		state.LastOutput = ""
+	}
+
 	// 构建响应（不保存消息，由 Agent 统一管理）
 	response := &AgentResponse{
-		Content:   llmResult.Output,
+		Content:   output,
 		SessionID: state.SessionID,
 		Intent:    "normal",
 	}
@@ -230,7 +246,7 @@ func handleNormalStop(state *QueryState, llmResult LLMResult, query string) Quer
 	// 将生成的消息加入状态，供 Agent 保存
 	state.Messages = append(state.Messages, ConversationMessage{
 		Role:      "assistant",
-		Content:   llmResult.Output,
+		Content:   output,
 		Timestamp: time.Now(),
 	})
 
@@ -261,7 +277,7 @@ func handleMaxTokens(state *QueryState, llmResult LLMResult) QueryLoopResult {
 	}
 
 	// 续写策略：保留已输出内容，请求继续
-	state.LastOutput = llmResult.Output
+	state.LastOutput += llmResult.Output
 
 	// 返回继续循环（下次调用会自动处理续写）
 	return QueryLoopResult{
@@ -331,12 +347,15 @@ func buildMessagesForLLM(state *QueryState, query string) []ConversationMessage 
 		}
 	}
 
-	// 添加当前问题
-	messages = append(messages, ConversationMessage{
-		Role:      "user",
-		Content:   query,
-		Timestamp: time.Now(),
-	})
+	// 仅在存在新输入时添加当前问题。工具先执行的路径已经把原问题
+	// 写入 state.Messages，此时 query 为空，不能再制造一条空 user 消息。
+	if strings.TrimSpace(query) != "" {
+		messages = append(messages, ConversationMessage{
+			Role:      "user",
+			Content:   query,
+			Timestamp: time.Now(),
+		})
+	}
 
 	// 如果有续写需求，添加续写提示
 	if state.LastOutput != "" {
@@ -412,6 +431,13 @@ func callLLMWithStreaming(messages []ConversationMessage, systemPrompt string) L
 	log.Printf("[QueryLoop] LLM 输出估算: %d chars ≈ %d tokens", utf8.RuneCountInString(output), estimatedOutputTokens)
 
 	if err != nil {
+		if pkg.IsLLMError(err, pkg.ErrorMaxTokens) {
+			return LLMResult{
+				Output:     pkg.GetPartialContent(err),
+				StopReason: StopReasonMaxTokens,
+				Error:      err,
+			}
+		}
 		return LLMResult{
 			StopReason: StopReasonError,
 			Error:      err,
@@ -465,14 +491,14 @@ func detectToolCalls(output string) []ToolCall {
 		if len(match) >= 3 {
 			toolNameStr := strings.TrimSpace(match[1])
 			paramJSON := strings.TrimSpace(match[2])
-			
+
 			// 清理 JSON：移除可能存在的 Markdown 代码块包裹
 			paramJSON = strings.TrimPrefix(paramJSON, "```json")
 			paramJSON = strings.TrimPrefix(paramJSON, "```")
 			paramJSON = strings.TrimSuffix(paramJSON, "```")
 			paramJSON = strings.TrimSpace(paramJSON)
 
-			log.Printf("[QueryLoop] 检测到工具调用意图: %s, 参数: %s", toolNameStr, paramJSON)
+			log.Printf("[QueryLoop] 检测到工具调用意图: %s, 参数长度: %d", toolNameStr, len([]rune(paramJSON)))
 
 			// 容错处理：如果不是 JSON，尝试寻找其中包含的 JSON 块
 			if paramJSON != "" && !strings.HasPrefix(paramJSON, "{") {
@@ -490,7 +516,7 @@ func detectToolCalls(output string) []ToolCall {
 					// 容错处理：如果依然解析失败，但看起来像是由于非贪婪匹配截断导致的
 					// 我们尝试在整个 output 中寻找从匹配点开始到最后一个 ) 的内容
 					log.Printf("[QueryLoop] JSON 解析失败: %v, 尝试扩大范围解析...", err)
-					
+
 					// 如果解析失败，且内容包含 { 但不平衡，尝试寻找完整的 JSON 块
 					if strings.Contains(paramJSON, "{") {
 						// 寻找当前工具名后的第一个 {
@@ -515,7 +541,7 @@ func detectToolCalls(output string) []ToolCall {
 										}
 									}
 								}
-								
+
 								if found {
 									extendedJSON := strings.TrimSpace(remaining[jsonStart:jsonEnd])
 									if err2 := json.Unmarshal([]byte(extendedJSON), &params); err2 == nil {
@@ -550,7 +576,7 @@ func detectToolCalls(output string) []ToolCall {
 
 					// 如果最终还是失败，且不是 save_note，则执行兜底包装
 					if params == nil {
-						log.Printf("[QueryLoop] 参数非 JSON 格式且无法自动修复，尝试自动包装为 query: %q", paramJSON)
+						log.Printf("[QueryLoop] 参数非 JSON 格式且无法自动修复，按 query 包装（长度=%d）", len([]rune(paramJSON)))
 						params = map[string]interface{}{"query": paramJSON}
 					}
 				}
@@ -565,63 +591,21 @@ func detectToolCalls(output string) []ToolCall {
 	if len(calls) == 0 && strings.Contains(output, "Action:") {
 		log.Printf("[QueryLoop] 警告: 输出包含 Action: 关键字但未匹配到有效工具调用。输出片段: %q", truncateOutput(output, 100))
 	}
-	
+
 	return calls
 }
 
-// handleToolUse 处理工具调用
-// TODO: 待完善 - 需要支持 LLM 自主决定调用工具的场景
+// handleToolUse 处理 LLM 自主工具调用。
+// 工具统一交回 Agent 外层执行，以便复用权限、去重、引用收集和前端轨迹。
 func handleToolUse(state *QueryState, llmResult LLMResult, query string) QueryLoopResult {
-	// 执行工具
-	toolExecutor := NewToolExecutor()
-	var toolResults []ToolResult
-	var toolCallInfos []ToolCallInfo
-
-	for i, toolCall := range llmResult.ToolCalls {
-		result, info := toolExecutor.ExecuteWithTiming(i+1, toolCall, nil)
-		toolResults = append(toolResults, result)
-		toolCallInfos = append(toolCallInfos, info)
-
-		// 检查是否执行失败
-		if strings.Contains(result.Output, "失败") {
-			log.Printf("[QueryLoop] 工具 [%d] 执行失败，中断后续", i)
-			break
-		}
-	}
-
-	// 1. 将 LLM 的输出（包含 Thought 和 Action）加入消息历史
+	// 将包含 Action 的助手消息加入历史，供下一轮读取工具结果。
 	state.Messages = append(state.Messages, ConversationMessage{
 		Role:      "assistant",
 		Content:   llmResult.Output,
 		Timestamp: time.Now(),
 	})
-
-	// 2. 将工具结果加入消息（使用 user 角色 + 前缀，兼容 API）
-	for _, result := range toolResults {
-		toolResultMsg := ConversationMessage{
-			Role:      "user",
-			Content:   "[工具执行结果]\n" + result.Output,
-			Timestamp: time.Now(),
-		}
-		state.Messages = append(state.Messages, toolResultMsg)
-	}
-
-	state.ActiveToolCalls = nil
+	state.ActiveToolCalls = append([]ToolCall(nil), llmResult.ToolCalls...)
 	state.TurnCount++
-
-	// 检查是否有工具执行失败，如果失败则停止循环
-	for _, result := range toolResults {
-		if strings.Contains(result.Output, "失败") {
-			log.Printf("[QueryLoop] 检测到工具执行失败，停止循环并输出错误")
-			return QueryLoopResult{
-				Response:   nil, // 由 Agent.Ask 构建最终响应
-				Transition: TransitionStop,
-				Error:      nil,
-			}
-		}
-	}
-
-	// 继续循环，请求 LLM 处理工具结果
 	return QueryLoopResult{
 		Response:   nil,
 		Transition: TransitionContinue,
@@ -665,6 +649,9 @@ func isPromptTooLong(err error) bool {
 	if err == nil {
 		return false
 	}
+	if pkg.IsLLMError(err, pkg.ErrorPromptTooLong) {
+		return true
+	}
 	errMsg := err.Error()
 	return strings.Contains(errMsg, "prompt too long") ||
 		strings.Contains(errMsg, "context_length_exceeded") ||
@@ -696,6 +683,7 @@ const MaxRecoveryAttempts = 3
 
 // callLLMInternal 内部 LLM 调用（独立接口，不依赖 RAG）
 func callLLMInternal(messages []map[string]string, systemPrompt string) (string, error) {
-	// 直接使用 pkg.AskAI
-	return pkg.AskAI(messages, systemPrompt)
+	// 普通回答无需继承全局可能过大的输出上限；若被截断，QueryLoop
+	// 已有 max_tokens 恢复机制可继续生成。
+	return pkg.AskAIWithConfig(messages, systemPrompt, 8192)
 }

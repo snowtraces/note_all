@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased] - 2026-08-02
+
+### Added
+- **Agent 全链路审计与优化文档**：新增 `docs/design/agent-audit-2026-07-26.md`，对 Agent 前后端、意图识别、RAG 检索、工具编排及上下文治理进行了系统性审计与方案沉淀。
+- **会话历史压缩与归档测试**：新增 `session_compression_test.go` 并扩充 `agent_test.go`、`intent_test.go`、`archive_filter_test.go`，覆盖会话压缩与追问相关性判断。
+
+### Fixed
+- **Agent 追问与活跃文档判定**：重构 `intent.go` 中的追问识别与话题切换判定，增加上下文相关性校验，防止在存在残留活跃文档时误跳过新检索。
+- **RAG 检索与分词清洗**：优化 `rag.go` 及同义词扩展/改写逻辑，修复 FTS5 在 trigram 分词模式下的查询清洗与盲区召回问题，提升混合检索精准度。
+- **工具调用上下文丢失**：修复 Agent 工具执行后原始用户问题丢失的问题，确保 QueryLoop 多步调优与截断恢复流程上下文完整传递。
+
 ## [Unreleased] - 2026-06-24
 
 ### Fixed

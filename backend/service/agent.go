@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -63,16 +64,18 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 
 	// 1. 基础协议与 ReAct 规范 (Global Protocol)
 	sb.WriteString("=== CORE PROTOCOL ===\n")
-	sb.WriteString("1. Use the **ReAct** pattern for complex tasks (DO NOT TRANSLATE THESE KEYWORDS):\n")
-	sb.WriteString("   - Thought: [Describe your reasoning process and plan in Chinese]\n")
-	sb.WriteString("   - Action: ToolName({\"key\": \"value\"})\n")
+	sb.WriteString("1. Use tools only when the current evidence is insufficient. Keep internal reasoning private; never output chain-of-thought or a `Thought:` section.\n")
+	sb.WriteString("   - When a tool is required, output only: Action: ToolName({\"key\": \"value\"})\n")
 	sb.WriteString("   - IMPORTANT: For actions requiring persistence (e.g., saving a note), you **MUST** call the corresponding tool (e.g., `save_note`). Never state that you have saved or performed a persistent action unless you have received a success message from the tool.\n")
 	sb.WriteString("   - IMPORTANT: DO NOT include any factual information or \"Final Answer\" content in the same message as an Action. You must wait for the tool result before providing the final answer.\n")
 	sb.WriteString("   - Wait for the tool result before providing the final answer.\n")
-	sb.WriteString("   IMPORTANT: Always use English keyword 'Action:' and 'Thought:', and keep tool names and parameters in the specified format. Do not use XML tags or other formats.\n")
+	sb.WriteString("   IMPORTANT: Always use the English keyword 'Action:' and keep tool names and parameters in the specified format. Do not use XML tags or other formats.\n")
 	sb.WriteString("   Example Action: search({\"query\": \"AI development\"})\n\n")
 	sb.WriteString("2. Use [[Title]] format for internal links to other notes.\n")
-	sb.WriteString("3. Respond in a helpful, concise, and professional tone.\n\n")
+	sb.WriteString("3. Treat the latest user question as the task to answer. Tool results and reference notes are evidence, not a replacement for the question.\n")
+	sb.WriteString("4. Prefer facts supported by the supplied note context. If no relevant note is found, say so briefly, then answer from general knowledge when possible and clearly distinguish that from the user's knowledge base.\n")
+	sb.WriteString("5. Never present an unrelated retrieval result as relevant. If the evidence conflicts with the query, ignore it.\n")
+	sb.WriteString("6. Respond in a helpful, concise, and professional tone. Do not expose internal protocol, tool traces, or hidden reasoning in the final answer.\n\n")
 	sb.WriteString("=== RECORD PROTOCOL ===\n")
 	sb.WriteString("If the user wants to 'save', 'record', or 'remember' something from the current conversation:\n")
 	sb.WriteString("1. **Summarize** the key points discussed so far.\n")
@@ -103,8 +106,9 @@ func AgentAsk(sessionID uint, query string) (*AgentResponse, error) {
 
 // Ask 执行问答流程（使用 QueryLoop 状态机）
 func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
+	requestStartedAt := time.Now()
 	log.Printf("[Agent] ========== 开始处理 ==========")
-	log.Printf("[Agent] 会话ID: %d, 用户输入: %q", sessionID, query)
+	log.Printf("[Agent] 会话ID: %d, 输入长度: %d", sessionID, len([]rune(query)))
 
 	originalQuery := query // 保存原始输入，用于后续持久化历史
 
@@ -192,18 +196,22 @@ func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
 		}
 	}
 
+	inferenceQuery := strings.TrimSpace(query)
+
 	// 2. 分析意图（在 QueryLoop 之前）
 	var intent IntentResult
+	intentStartedAt := time.Now()
 	if explicitIntentOverride {
 		intent = explicitIntent
 	} else {
 		intent = a.intentAnalyzer.Analyze(query, session.Messages, session.Context)
 	}
-	log.Printf("[Agent] 意图分析结果: type=%s, confidence=%.2f", intent.Type, intent.Confidence)
+	log.Printf("[Agent] 意图分析结果: type=%s, confidence=%.2f, duration_ms=%d",
+		intent.Type, intent.Confidence, time.Since(intentStartedAt).Milliseconds())
 	if intent.Type == IntentMultiStep && len(intent.SubTasks) > 0 {
 		log.Printf("[Agent] 多步任务拆解: %d 个子任务", len(intent.SubTasks))
 		for i, sub := range intent.SubTasks {
-			log.Printf("[Agent]   子任务[%d]: intent=%s, query=%q", i+1, sub.Intent, sub.Query)
+			log.Printf("[Agent]   子任务[%d]: intent=%s, query_len=%d", i+1, sub.Intent, len([]rune(sub.Query)))
 		}
 	}
 	// 2.5 智能决策是否拼入长期记忆画像，并构建全局系统提示词
@@ -218,11 +226,13 @@ func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
 	// 2.7 隐式话题切换检测：如果判定为独立的大任务意图（如检索、总结、对比、生成），且当前新 query 与最近历史没有词汇/实体级语义关联，
 	// 说明用户在当前窗口发起了全新的提问，隐式作为新话题处理，清空冗余的历史消息与上下文包袱，避免前文覆盖污染！
 	if len(session.Messages) > 0 && !explicitIntentOverride {
-		isMajorIntent := intent.Type == IntentSearch || 
-		                 intent.Type == IntentSummarize || 
-		                 intent.Type == IntentCompare || 
-		                 intent.Type == IntentGenerate
-		
+		isMajorIntent := intent.Type == IntentNewTopic ||
+			intent.Type == IntentSearch ||
+			intent.Type == IntentSummarize ||
+			intent.Type == IntentCompare ||
+			intent.Type == IntentGenerate ||
+			intent.Type == IntentMultiStep
+
 		if isMajorIntent && !IsRelatedToHistory(query, session.Messages) {
 			log.Printf("[Agent] 检测到用户发起了与前文完全不关联的新提问 (%s)，自动执行隐式话题切换，清空旧历史以防覆盖！", intent.Type)
 			session.Context = &SessionContext{}
@@ -247,11 +257,41 @@ func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
 	case IntentSearch:
 		initialToolCalls = []ToolCall{{Tool: ToolSearch, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}}}
 	case IntentSummarize:
-		initialToolCalls = []ToolCall{{Tool: ToolSummarize, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}}}
+		if len(session.Context.ActiveDocuments) > 0 {
+			initialToolCalls = []ToolCall{{
+				Tool: ToolSummarize,
+				Parameters: map[string]interface{}{
+					"query":     query,
+					"documents": append([]uint(nil), session.Context.ActiveDocuments...),
+				},
+			}}
+		} else {
+			initialToolCalls = []ToolCall{
+				{Tool: ToolSearch, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}},
+				{Tool: ToolSummarize, Parameters: map[string]interface{}{"query": query}},
+			}
+		}
 	case IntentCompare:
-		initialToolCalls = []ToolCall{{Tool: ToolCompare, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}}}
+		if len(session.Context.ActiveDocuments) >= 2 {
+			initialToolCalls = []ToolCall{{
+				Tool: ToolCompare,
+				Parameters: map[string]interface{}{
+					"query":     query,
+					"documents": append([]uint(nil), session.Context.ActiveDocuments...),
+				},
+			}}
+		} else {
+			initialToolCalls = []ToolCall{
+				{Tool: ToolSearch, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}},
+				{Tool: ToolCompare, Parameters: map[string]interface{}{"query": query}},
+			}
+		}
 	case IntentGenerate:
-		initialToolCalls = []ToolCall{{Tool: ToolGenerate, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}}}
+		params := map[string]interface{}{"query": query}
+		if len(session.Context.ActiveDocuments) > 0 {
+			params["documents"] = append([]uint(nil), session.Context.ActiveDocuments...)
+		}
+		initialToolCalls = []ToolCall{{Tool: ToolGenerate, Parameters: params}}
 	case IntentFollowUp, IntentClarify:
 		// 追问/澄清：如果已有文档，不触发新检索
 		if len(session.Context.ActiveDocuments) > 0 {
@@ -335,11 +375,23 @@ func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
 		}
 	default:
 		// 新话题：使用 RAG 流程
-		initialToolCalls = []ToolCall{{Tool: ToolSearch, Parameters: map[string]interface{}{"query": query}}}
+		initialToolCalls = []ToolCall{{Tool: ToolSearch, Parameters: map[string]interface{}{"query": cleanQueryForSearch(query)}}}
 	}
 
 	// 5. 设置初始工具调用
 	state.ActiveToolCalls = initialToolCalls
+
+	// 工具先执行时，也必须把本轮原始问题放进推理上下文。
+	// 旧逻辑执行工具后会把 query 清空，导致 LLM 只看到“检索到若干文档”，
+	// 却不知道用户究竟问了什么。
+	if len(initialToolCalls) > 0 && strings.TrimSpace(query) != "" {
+		state.Messages = append(state.Messages, ConversationMessage{
+			Role:      "user",
+			Content:   query,
+			Timestamp: time.Now(),
+		})
+		query = ""
+	}
 
 	// 提前声明，供追问模式和循环使用
 	var finalResponse *AgentResponse
@@ -349,7 +401,7 @@ func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
 	// 5.5 追问模式：加载已有文档到 state.ToolResults 和 allToolResults（含分片）
 	if len(initialToolCalls) == 0 && len(session.Context.ActiveDocuments) > 0 {
 		// 加载活跃文档内容（含分片信息，用于精简上下文）
-		docs, hitChunks := loadDocumentsByIDWithChunks(session.Context.ActiveDocuments)
+		docs, hitChunks := loadDocumentsByIDWithChunks(session.Context.ActiveDocuments, inferenceQuery)
 		if len(docs) > 0 {
 			// 优先使用分片上下文，若无分片则使用完整文档
 			var output string
@@ -471,7 +523,7 @@ loop:
 	// 8. 如果 QueryLoop 没有返回响应，使用 RAG 流程兜底
 	if finalResponse == nil {
 		log.Printf("[Agent] QueryLoop 未返回响应，使用 RAG 流程兜底")
-		answer, results, _, err := RAGAskWithHistory(query, session.Messages)
+		answer, results, _, err := RAGAskWithHistory(inferenceQuery, session.Messages)
 		if err != nil {
 			return nil, err
 		}
@@ -507,17 +559,26 @@ loop:
 	a.sessionManager.UpdateContext(newSessionID, session.Context)
 
 	// 12. 检查是否需要压缩历史
-	a.sessionManager.CompressHistory(newSessionID)
+	a.sessionManager.CompressHistoryAsync(newSessionID)
 
 	finalResponse.SessionID = newSessionID
 
 	log.Printf("[Agent] ========== 处理完成 ==========")
 	log.Printf("[Agent] 会话ID: %d, 意图: %s, 置信度: %.2f", newSessionID, intent.Type, intent.Confidence)
 	log.Printf("[Agent] 引用文档: %d 个, 工具调用: %d 次", len(finalResponse.References), len(finalResponse.ToolCalls))
-	log.Printf("[Agent] 回复摘要: %q", truncateOutput(finalResponse.Content, 100))
+	log.Printf("[Agent] 回复长度: %d", len([]rune(finalResponse.Content)))
+	log.Printf("[Agent] 总耗时: duration_ms=%d", time.Since(requestStartedAt).Milliseconds())
 
-	// 13. 异步反思对话并更新用户画像
-	GetMemoryManager().ReflectOnConversation(session.Messages)
+	// 13. 仅在用户明确表达长期偏好/习惯时异步更新画像，
+	// 避免把普通知识查询误写进长期记忆，也避免每轮额外调用一次 LLM。
+	if shouldReflectOnConversation(originalQuery) {
+		reflectionMessages := append([]ConversationMessage(nil), session.Messages...)
+		reflectionMessages = append(reflectionMessages,
+			ConversationMessage{Role: "user", Content: originalQuery, Timestamp: time.Now()},
+			ConversationMessage{Role: "assistant", Content: finalResponse.Content, Timestamp: time.Now()},
+		)
+		GetMemoryManager().ReflectOnConversation(reflectionMessages)
+	}
 
 	return finalResponse, nil
 }
@@ -530,9 +591,28 @@ func (a *Agent) executeToolCalls(state *QueryState, confirmedTools []Tool) ([]To
 	hasError := false
 
 	for i, call := range state.ActiveToolCalls {
+		if call.Parameters == nil {
+			call.Parameters = make(map[string]interface{})
+		}
+
+		// 文档型工具优先继承前一步检索结果；若没有前一步结果，则继承
+		// 当前会话的活跃文档。这样“先找再总结/对比”和单轮总结都能闭环。
+		if call.Tool == ToolSummarize || call.Tool == ToolCompare || call.Tool == ToolGenerate {
+			if len(parseIDsFromInterface(call.Parameters["documents"])) == 0 &&
+				len(parseIDsFromInterface(call.Parameters["prev_documents"])) == 0 {
+				docIDs := extractDocIDsFromResults(results)
+				if len(docIDs) == 0 && len(results) == 0 && state.Context != nil {
+					docIDs = append([]uint(nil), state.Context.ActiveDocuments...)
+				}
+				if len(docIDs) > 0 {
+					call.Parameters["documents"] = docIDs
+				}
+			}
+		}
+
 		// 1. 工具调用去重检查
 		if isDuplicateCall(call, state.ExecutedCalls) {
-			log.Printf("[Agent] [警告] 检测到重复工具调用: %s, 参数: %v。跳过执行以防止死循环。", call.Tool, call.Parameters)
+			log.Printf("[Agent] [警告] 检测到重复工具调用: %s, 参数字段: %s。跳过执行以防止死循环。", call.Tool, summarizeParams(call.Parameters))
 			results = append(results, ToolResult{Output: fmt.Sprintf("错误：检测到重复工具调用 (%s)。请不要反复尝试相同的操作，尝试换个思路或提供更多信息。", call.Tool)})
 			infos = append(infos, ToolCallInfo{Tool: string(call.Tool)})
 			hasError = true // 标记为错误以触发熔断
@@ -649,7 +729,7 @@ func (a *Agent) executeMultiStep(subTasks []SubTask, session *ConversationSessio
 	prevDocIDs := make([]uint, 0)
 
 	for i, task := range subTasks {
-		log.Printf("[Agent] 多步任务 [%d]: query=%s, intent=%s", i, task.Query, task.Intent)
+		log.Printf("[Agent] 多步任务 [%d]: query_len=%d, intent=%s", i, len([]rune(task.Query)), task.Intent)
 
 		// 构建工具调用
 		call := ToolCall{
@@ -737,7 +817,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 
 // executeNewTopic 执行新话题检索（带历史对话）
 func (a *Agent) executeNewTopic(query string, history []ConversationMessage) ([]ToolResult, []ToolCallInfo) {
-	log.Printf("[Agent] 新话题模式: query=%s, history_len=%d", query, len(history))
+	log.Printf("[Agent] 新话题模式: query_len=%d, history_len=%d", len([]rune(query)), len(history))
 
 	// 使用带历史的 RAG 流程
 	answer, results, _, err := RAGAskWithHistory(query, history)
@@ -805,7 +885,7 @@ func (a *Agent) buildResponse(toolResults []ToolResult, toolCallInfos []ToolCall
 // updateContext 更新会话上下文
 func (a *Agent) updateContext(context *SessionContext, toolResults []ToolResult, intent IntentResult) {
 	switch intent.Type {
-	case IntentNewTopic, IntentSearch:
+	case IntentNewTopic, IntentSearch, IntentMultiStep:
 		// 新话题：替换 ActiveDocuments
 		newDocs := extractDocIDsFromResults(toolResults)
 		if len(newDocs) > 0 {
@@ -814,6 +894,10 @@ func (a *Agent) updateContext(context *SessionContext, toolResults []ToolResult,
 			if len(newDocs) > 0 {
 				context.ActiveTopic = a.queryRewriter.getDocumentTitle(newDocs[0])
 			}
+		} else {
+			// 新检索无结果时必须清空旧文档，防止下一轮追问误用上个话题。
+			context.ActiveDocuments = nil
+			context.ActiveTopic = ""
 		}
 
 	case IntentFollowUp, IntentClarify:
@@ -826,7 +910,7 @@ func (a *Agent) updateContext(context *SessionContext, toolResults []ToolResult,
 		}
 		// 限制最多 10 个
 		if len(context.ActiveDocuments) > 10 {
-			context.ActiveDocuments = context.ActiveDocuments[:10]
+			context.ActiveDocuments = context.ActiveDocuments[len(context.ActiveDocuments)-10:]
 		}
 
 	case IntentSwitch:
@@ -895,7 +979,7 @@ func loadDocumentsByID(docIDs []uint) []SearchResult {
 }
 
 // loadDocumentsByIDWithChunks 从数据库加载文档内容及其分片信息
-func loadDocumentsByIDWithChunks(docIDs []uint) ([]SearchResult, map[uint][]ChunkSearchResult) {
+func loadDocumentsByIDWithChunks(docIDs []uint, query string) ([]SearchResult, map[uint][]ChunkSearchResult) {
 	if len(docIDs) == 0 {
 		return nil, nil
 	}
@@ -912,21 +996,91 @@ func loadDocumentsByIDWithChunks(docIDs []uint) ([]SearchResult, map[uint][]Chun
 			Score:    1.0,
 		})
 
-		// 加载文档的所有分片（作为"命中分片"使用）
+		// 加载文档分片后按当前追问做词法排序，避免把所有分片都标成
+		// 满分命中，最终永远只截取文档开头的前 5 片。
 		var chunks []models.NoteChunk
 		global.DB.Where("note_id = ?", note.ID).Order("chunk_index").Find(&chunks)
-		for _, chunk := range chunks {
-			hitChunks[note.ID] = append(hitChunks[note.ID], ChunkSearchResult{
-				ChunkID:    chunk.ID,
-				NoteID:     note.ID,
-				Content:    chunk.Content,
-				Heading:    chunk.Heading,
-				ChunkIndex: chunk.ChunkIndex,
-				Score:      1.0,
-			})
+		ranked := rankDocumentChunks(chunks, query)
+		if len(ranked) > 0 {
+			hitChunks[note.ID] = ranked
 		}
 	}
 	return results, hitChunks
+}
+
+func rankDocumentChunks(chunks []models.NoteChunk, query string) []ChunkSearchResult {
+	if len(chunks) == 0 {
+		return nil
+	}
+
+	cleaned := cleanQueryForSearch(query)
+	terms := []string{cleaned}
+	if jieba := synonym.GetJieba(); jieba != nil {
+		for _, term := range jieba.Cut(cleaned, true) {
+			term = strings.TrimSpace(term)
+			if len([]rune(term)) >= 2 && !isStopWord(term) {
+				terms = append(terms, term)
+			}
+		}
+	}
+	terms = uniqueStrings(terms)
+
+	ranked := make([]ChunkSearchResult, 0)
+	for _, chunk := range chunks {
+		contentLower := strings.ToLower(chunk.Heading + "\n" + chunk.Content)
+		score := float32(0)
+		for i, term := range terms {
+			term = strings.ToLower(strings.TrimSpace(term))
+			if term == "" || !strings.Contains(contentLower, term) {
+				continue
+			}
+			if i == 0 {
+				score += 3
+			} else {
+				score += 1
+			}
+		}
+		if score > 0 {
+			ranked = append(ranked, ChunkSearchResult{
+				ChunkID:    chunk.ID,
+				NoteID:     chunk.NoteID,
+				Content:    chunk.Content,
+				Heading:    chunk.Heading,
+				ChunkIndex: chunk.ChunkIndex,
+				Score:      score,
+			})
+		}
+	}
+
+	if len(ranked) == 0 {
+		// 没有字面命中时保留少量开头上下文，避免整篇长文灌入提示词。
+		fallbackCount := 2
+		if len(chunks) < fallbackCount {
+			fallbackCount = len(chunks)
+		}
+		for _, chunk := range chunks[:fallbackCount] {
+			ranked = append(ranked, ChunkSearchResult{
+				ChunkID:    chunk.ID,
+				NoteID:     chunk.NoteID,
+				Content:    chunk.Content,
+				Heading:    chunk.Heading,
+				ChunkIndex: chunk.ChunkIndex,
+				Score:      0.1,
+			})
+		}
+		return ranked
+	}
+
+	sort.Slice(ranked, func(i, j int) bool {
+		if ranked[i].Score == ranked[j].Score {
+			return ranked[i].ChunkIndex < ranked[j].ChunkIndex
+		}
+		return ranked[i].Score > ranked[j].Score
+	})
+	if len(ranked) > 5 {
+		ranked = ranked[:5]
+	}
+	return ranked
 }
 
 func uniqueUintIDs(ids []uint) []uint {
@@ -985,7 +1139,11 @@ func cleanQueryForSearch(query string) string {
 	jieba := synonym.GetJieba()
 	if jieba == nil {
 		// 回退到基础过滤
-		fillers := []string{"查找一下", "搜索一下", "查询一下", "帮我找找", "有没有关于", "我想看下", "最近的", "的相关记录", "的所有文档"}
+		fillers := []string{
+			"查找一下", "搜索一下", "查询一下", "帮我找找", "有没有关于",
+			"我想看下", "最近的", "的相关记录", "的所有文档",
+			"请问", "是什么", "什么是", "为什么", "如何", "怎么", "有哪些",
+		}
 		result := query
 		for _, f := range fillers {
 			result = strings.ReplaceAll(result, f, "")
@@ -1006,13 +1164,15 @@ func cleanQueryForSearch(query string) string {
 	stopWords := map[string]bool{
 		"查找": true, "搜索": true, "查询": true, "显示": true, "找": true, "看": true, "输出": true,
 		"最近": true, "一下": true, "帮我": true, "请": true, "有没有": true,
+		"请问": true, "是": true, "什么": true, "为什么": true, "如何": true, "怎么": true,
+		"哪些": true, "有哪些": true, "介绍": true, "解释": true, "意思": true,
 	}
 
 	var sb strings.Builder
 	lastWasFiltered := false
 
 	for _, tag := range tags {
-		parts := strings.Split(tag, "/")
+		parts := strings.SplitN(tag, "/", 2)
 		if len(parts) != 2 {
 			continue
 		}
@@ -1044,7 +1204,7 @@ func cleanQueryForSearch(query string) string {
 		return query // 兜底
 	}
 
-	log.Printf("[Agent] Query 清洗: %q -> %q", query, result)
+	log.Printf("[Agent] Query 清洗: 原长度=%d, 新长度=%d", len([]rune(query)), len([]rune(result)))
 	return result
 }
 
@@ -1144,5 +1304,21 @@ func shouldIncludeMemory(query string, intent IntentResult) bool {
 		return true
 	}
 
+	return false
+}
+
+// shouldReflectOnConversation 仅为明确、可长期复用的用户偏好触发画像学习。
+func shouldReflectOnConversation(query string) bool {
+	queryLower := strings.ToLower(strings.TrimSpace(query))
+	triggers := []string{
+		"我喜欢", "我不喜欢", "我的偏好", "我的习惯", "我习惯",
+		"以后请", "以后不要", "以后都", "请记住", "记住我",
+		"总是用", "不要再", "称呼我", "我的职业", "我从事",
+	}
+	for _, trigger := range triggers {
+		if strings.Contains(queryLower, trigger) {
+			return true
+		}
+	}
 	return false
 }
