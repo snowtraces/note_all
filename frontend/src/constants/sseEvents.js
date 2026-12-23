@@ -23,6 +23,18 @@ const SSE_EVENT_MAP = {
     duration: 4000,
     action: 'review_ready',
   },
+  review_empty: {
+    message: '暂无可回顾的碎片，先去收集一些灵感吧',
+    type: 'info',
+    duration: 4000,
+    action: 'review_empty',
+  },
+  review_failed: {
+    message: '回顾生成失败，请稍后重试',
+    type: 'error',
+    duration: 4000,
+    action: 'review_failed',
+  },
   weixin_msg: {
     message: '收到微信新消息',
     type: 'info',

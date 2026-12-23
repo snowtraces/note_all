@@ -321,8 +321,15 @@ function AppContent() {
           window.dispatchEvent(new Event('WIKI_LIST_REFRESH'));
         } else if (eventConfig.action === 'image_gen_refresh') {
           window.dispatchEvent(new Event('IMAGE_GEN_REFRESH'));
-        } else if (eventConfig.action === 'review_ready') {
-          window.dispatchEvent(new Event('REVIEW_READY'));
+        } else if (
+          eventConfig.action === 'review_ready' ||
+          eventConfig.action === 'review_empty' ||
+          eventConfig.action === 'review_failed'
+        ) {
+          // 无论成功、无碎片还是失败，都通知回顾页结束加载状态
+          window.dispatchEvent(new CustomEvent('REVIEW_FINISHED', {
+            detail: { status: eventConfig.action },
+          }));
         } else if (eventConfig.action === 'weixin_msg') {
           window.dispatchEvent(new Event('WEIXIN_MSG'));
         } else if (eventConfig.action === 'weixin_status') {

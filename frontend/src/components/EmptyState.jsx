@@ -32,14 +32,15 @@ export default function EmptyState({ onAsk, onItemClick, serendipityData, setSer
 // ... existing effects ...
   useEffect(() => {
     getLatestReview().then(r => { if (r) setReviewContent(r); }).catch(() => { });
-    const handler = () => {
-      getLatestReview().then(r => { if (r) setReviewContent(r); }).catch(() => { });
+    const handler = (event) => {
       setReviewLoading(false);
-      // 自动切到回顾 tab
-      setActiveTab('review');
+      if (event.detail?.status === 'review_ready') {
+        setActiveTab('review');
+        getLatestReview().then(r => { if (r) setReviewContent(r); }).catch(() => { });
+      }
     };
-    window.addEventListener('REVIEW_READY', handler);
-    return () => window.removeEventListener('REVIEW_READY', handler);
+    window.addEventListener('REVIEW_FINISHED', handler);
+    return () => window.removeEventListener('REVIEW_FINISHED', handler);
   }, []);
 
   const handleGenerateReview = () => {

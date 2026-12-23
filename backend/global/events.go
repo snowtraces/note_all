@@ -10,5 +10,7 @@ const (
 	SSEWikiCompiled    SSEEvent = "wiki_compiled"
 	SSEWikiSniffed     SSEEvent = "wiki_sniffed"
 	SSEReviewReady     SSEEvent = "review_ready"
+	SSEReviewEmpty     SSEEvent = "review_empty"
+	SSEReviewFailed    SSEEvent = "review_failed"
 	SSEImageGenRefresh SSEEvent = "image_gen_refresh"
 )

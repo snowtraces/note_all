@@ -43,6 +43,8 @@ func GenerateDailyReview() {
 
 	if len(notes) == 0 {
 		log.Printf("[Review] 无可回顾的碎片")
+		// 终止结果也要推送，避免前端停留在「生成中」
+		global.SSEBus.Publish(global.SSEReviewEmpty)
 		return
 	}
 
@@ -67,6 +69,7 @@ func GenerateDailyReview() {
 	}, reviewSystemPrompt)
 	if err != nil {
 		log.Printf("[Review] AI 回顾生成失败: %v", err)
+		global.SSEBus.Publish(global.SSEReviewFailed)
 		return
 	}
 
@@ -78,6 +81,7 @@ func GenerateDailyReview() {
 	}
 	if err := global.DB.Create(&review).Error; err != nil {
 		log.Printf("[Review] 回顾存储失败: %v", err)
+		global.SSEBus.Publish(global.SSEReviewFailed)
 		return
 	}
 
