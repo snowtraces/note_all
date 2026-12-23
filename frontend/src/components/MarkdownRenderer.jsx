@@ -1,22 +1,152 @@
 import React, { useEffect, useRef } from 'react';
 import { useEditor, EditorContent } from '@tiptap/react';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
 
 import './MarkdownEditor.css';
 import { getCommonExtensions } from './editor/commonExtensions';
 import { searchPluginKey } from './editor/SearchExtension';
+import { getMentionToolTitle } from '../constants/mentionTools';
 
-const preprocessContent = (text) => {
+const normalizeCitationText = (value) => String(value || '').toLowerCase().replace(/\s+/g, '').trim();
+
+const citationBigramContainment = (target, name) => {
+  const targetRunes = Array.from(target);
+  const nameRunes = Array.from(name);
+  if (targetRunes.length < 2 || nameRunes.length < 2) return 0;
+  const nameBigrams = new Set();
+  for (let i = 0; i < nameRunes.length - 1; i++) {
+    nameBigrams.add(nameRunes[i] + nameRunes[i + 1]);
+  }
+  let matched = 0;
+  let total = 0;
+  for (let i = 0; i < targetRunes.length - 1; i++) {
+    total++;
+    if (nameBigrams.has(targetRunes[i] + targetRunes[i + 1])) matched++;
+  }
+  return total ? matched / total : 0;
+};
+
+const resolveCitationId = (target, references) => {
+  const normalizedTarget = normalizeCitationText(target);
+  if (!normalizedTarget || !Array.isArray(references)) return null;
+  let bestId = null;
+  let bestScore = 0;
+  for (const ref of references) {
+    const id = ref?.id ?? ref?.ID;
+    if (!id) continue;
+    const names = [ref.original_name, ref.OriginalName, ref.ai_title, ref.AiTitle]
+      .map(normalizeCitationText)
+      .filter(Boolean);
+    for (const name of names) {
+      if (name === normalizedTarget) return id;
+      if (Array.from(normalizedTarget).length >= 4 && name.startsWith(normalizedTarget)) {
+        return id;
+      }
+      if (Array.from(normalizedTarget).length >= 4) {
+        const score = citationBigramContainment(normalizedTarget, name);
+        if (score > bestScore) {
+          bestScore = score;
+          bestId = id;
+        }
+      }
+    }
+  }
+  return bestScore >= 0.6 ? bestId : null;
+};
+
+const escapeMarkdownLabel = (text) => String(text).replace(/([\\\[\]])/g, '\\$1');
+
+const preprocessContent = (text, references = [], streaming = false) => {
   if (!text) return '';
-  // Replace [[tool:xxx]] with standard markdown inline code `🛠️ xxx`
-  let processed = text.replace(/\[\[tool:([a-zA-Z0-9_]+)\]\]/g, '`🛠️ $1`');
-  // Replace [[note:id|title]] with standard markdown link [📄 title](/note/id)
+  // [[tool:xxx]] → 使用中文名称的行内工具徽标，不直接暴露内部命令 ID
+  let processed = text.replace(/\[\[tool:([a-zA-Z0-9_]+)\]\]/g, (_, toolId) => `\`🛠️ ${getMentionToolTitle(toolId)}\``);
+  // [[note:id|title]] → 可直接打开对应笔记的引用胶囊
   processed = processed.replace(/\[\[note:(\d+)\|(.*?)\]\]/g, '[📄 $2](/note/$1)');
+
+  // 通用 [[笔记标题]] / [[标题|别名]] → 特殊引用胶囊，不再把原始双方括号直接展示给用户。
+  processed = processed.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawInner) => {
+    const [targetPart, aliasPart] = String(rawInner).split('|');
+    const target = (targetPart || '').trim();
+    if (!target) return '';
+    const label = (aliasPart || target).trim();
+    const safeLabel = escapeMarkdownLabel(label);
+    const noteId = resolveCitationId(target, references);
+    if (noteId) {
+      return `[📄 ${safeLabel}](/note/${noteId})`;
+    }
+    return `[📄 ${safeLabel}](#mention-${encodeURIComponent(target)})`;
+  });
+
+  // 流式过程中最后一个 [[ 可能尚未闭合，暂不显示半截语法符号。
+  if (streaming) {
+    processed = processed.replace(/\[\[[^\[\]]*$/, '');
+  }
   return processed;
 };
 
-const MarkdownRenderer = React.memo(({ content, className = '', searchQuery = '', activeSearchIndex = 0, onTotalMatchesChange, isRegex = false }) => {
+const StreamingMarkdownRenderer = React.memo(({ processedContent, className = '' }) => {
+  const components = React.useMemo(() => ({
+    a: ({ node, href = '', children, ...props }) => {
+      if (href.startsWith('/note/')) {
+        const noteId = href.match(/\/note\/(\d+)/)?.[1];
+        return (
+          <a
+            {...props}
+            href={href}
+            className="mention-chip"
+            onClick={(event) => {
+              event.preventDefault();
+              event.stopPropagation();
+              if (noteId) {
+                window.dispatchEvent(new CustomEvent('open-note', { detail: { id: parseInt(noteId, 10) } }));
+              }
+            }}
+          >
+            {children}
+          </a>
+        );
+      }
+      if (href.startsWith('#mention-')) {
+        return <span className="mention-chip mention-chip--static">{children}</span>;
+      }
+      return <a {...props} href={href} target="_blank" rel="noreferrer">{children}</a>;
+    },
+  }), []);
+
+  return (
+    <div className={`markdown-renderer-wrapper streaming-markdown-wrapper ${className}`}>
+      <div className="tiptap-content streaming-markdown-content">
+        <ReactMarkdown remarkPlugins={[remarkGfm]} components={components}>
+          {processedContent}
+        </ReactMarkdown>
+      </div>
+    </div>
+  );
+});
+
+const MarkdownRenderer = React.memo(({ content, references = [], streaming = false, className = '', searchQuery = '', activeSearchIndex = 0, onTotalMatchesChange, isRegex = false }) => {
+  const processedContent = React.useMemo(
+    () => preprocessContent(content, references, streaming),
+    [content, references, streaming]
+  );
+  if (streaming) {
+    return <StreamingMarkdownRenderer processedContent={processedContent} className={className} />;
+  }
+  return (
+    <TipTapMarkdownRenderer
+      processedContent={processedContent}
+      className={className}
+      searchQuery={searchQuery}
+      activeSearchIndex={activeSearchIndex}
+      onTotalMatchesChange={onTotalMatchesChange}
+      isRegex={isRegex}
+    />
+  );
+});
+
+const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', searchQuery = '', activeSearchIndex = 0, onTotalMatchesChange, isRegex = false }) => {
   const containerRef = useRef(null);
-  const processedContent = React.useMemo(() => preprocessContent(content), [content]);
 
   const editor = useEditor({
     editable: false,
@@ -99,19 +229,7 @@ const MarkdownRenderer = React.memo(({ content, className = '', searchQuery = ''
       const codes = container.querySelectorAll('code');
       codes.forEach(code => {
         if (code.textContent.includes('🛠️')) {
-          // 精美淡琥珀色胶囊设计
-          code.style.display = 'inline-flex';
-          code.style.alignItems = 'center';
-          code.style.gap = '4px';
-          code.style.padding = '1px 6px';
-          code.style.borderRadius = '6px';
-          code.style.background = 'rgba(245, 158, 11, 0.08)';
-          code.style.color = '#d97706';
-          code.style.border = '1px solid rgba(245, 158, 11, 0.2)';
-          code.style.fontSize = '12px';
-          code.style.fontWeight = '600';
-          code.style.fontFamily = 'inherit';
-          code.style.margin = '0 2px';
+          code.classList.add('tool-mention-chip');
         }
       });
 
@@ -119,39 +237,11 @@ const MarkdownRenderer = React.memo(({ content, className = '', searchQuery = ''
       const links = container.querySelectorAll('a');
       links.forEach(a => {
         const href = a.getAttribute('href') || '';
-        if (a.textContent.includes('📄') || href.startsWith('/note/')) {
+        if (a.textContent.includes('📄') || href.startsWith('/note/') || href.startsWith('#mention-')) {
           const match = href.match(/\/note\/(\d+)/);
           const noteId = match ? match[1] : null;
 
-          // 精美翡翠绿胶囊设计
-          a.style.display = 'inline-flex';
-          a.style.alignItems = 'center';
-          a.style.gap = '4px';
-          a.style.padding = '1px 6px';
-          a.style.borderRadius = '6px';
-          a.style.background = 'rgba(16, 185, 129, 0.08)';
-          a.style.color = '#059669';
-          a.style.border = '1px solid rgba(16, 185, 129, 0.2)';
-          a.style.textDecoration = 'none';
-          a.style.fontSize = '12px';
-          a.style.fontWeight = '600';
-          a.style.margin = '0 2px';
-          a.style.transition = 'all 0.20s cubic-bezier(0.4, 0, 0.2, 1)';
-          a.style.cursor = 'pointer';
-
-          // 微动画效果
-          a.onmouseenter = () => {
-            a.style.background = 'rgba(16, 185, 129, 0.16)';
-            a.style.borderColor = 'rgba(16, 185, 129, 0.4)';
-            a.style.transform = 'translateY(-1px)';
-            a.style.boxShadow = '0 4px 12px rgba(16, 185, 129, 0.15)';
-          };
-          a.onmouseleave = () => {
-            a.style.background = 'rgba(16, 185, 129, 0.08)';
-            a.style.borderColor = 'rgba(16, 185, 129, 0.2)';
-            a.style.transform = 'translateY(0)';
-            a.style.boxShadow = 'none';
-          };
+          a.classList.add('mention-chip');
 
           if (noteId) {
             a.onclick = (e) => {
@@ -160,6 +250,12 @@ const MarkdownRenderer = React.memo(({ content, className = '', searchQuery = ''
               // 分发全局事件，拉起笔记详情
               const event = new CustomEvent('open-note', { detail: { id: parseInt(noteId) } });
               window.dispatchEvent(event);
+            };
+          } else {
+            a.classList.add('mention-chip--static');
+            a.onclick = (e) => {
+              e.preventDefault();
+              e.stopPropagation();
             };
           }
         }

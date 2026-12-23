@@ -118,12 +118,7 @@ func (s *SystemApi) RebuildEmbeddings(c *gin.Context) {
 		}()
 
 		log.Println("[System] 分片向量全量重建任务开始...")
-		// 清空分片向量
-		global.DB.Exec("DELETE FROM note_chunk_embeddings")
-		global.DB.Exec("DELETE FROM note_chunks")
-
-		// 重建分片向量
-		if err := service.BackfillNoteChunks(); err != nil {
+		if err := service.RebuildNoteChunkIndex(); err != nil {
 			log.Printf("[System] 分片向量重建失败: %v", err)
 		} else {
 			log.Println("[System] 分片向量全量重建任务完成")
@@ -316,7 +311,7 @@ func (s *SystemApi) ExportZip(c *gin.Context) {
 		if !strings.HasSuffix(strings.ToLower(baseName), ".md") {
 			baseName += ".md"
 		}
-		
+
 		fileName := baseName
 		if count, exists := usedNames[baseName]; exists {
 			usedNames[baseName] = count + 1
@@ -342,7 +337,7 @@ func (s *SystemApi) ExportZip(c *gin.Context) {
 		frontmatter.WriteString(fmt.Sprintf("user_comment: %q\n", note.UserComment))
 		frontmatter.WriteString(fmt.Sprintf("file_type: %q\n", note.FileType))
 		frontmatter.WriteString(fmt.Sprintf("storage_id: %q\n", note.StorageID))
-		
+
 		var parentIDs []string
 		var parents []models.NoteItem
 		if err := global.DB.Model(&note).Association("Parents").Find(&parents); err == nil {
@@ -385,14 +380,14 @@ func (s *SystemApi) ExportZip(c *gin.Context) {
 			log.Printf("[Export] Attachment %s not found in storage: %v", storageID, err)
 			continue
 		}
-		
+
 		f, err := zipWriter.Create("attachments/" + storageID)
 		if err != nil {
 			reader.Close()
 			log.Printf("[Export] Failed to create zip entry for attachment %s: %v", storageID, err)
 			continue
 		}
-		
+
 		_, _ = io.Copy(f, reader)
 		reader.Close()
 	}
@@ -460,7 +455,7 @@ func (s *SystemApi) ImportZip(c *gin.Context) {
 
 			mimeType := http.DetectContentType(data)
 			filename := storageID
-			
+
 			var fileMeta models.FileMetadata
 			if err := global.DB.Where("storage_id = ?", storageID).First(&fileMeta).Error; err != nil {
 				fileMeta = models.FileMetadata{
@@ -476,9 +471,9 @@ func (s *SystemApi) ImportZip(c *gin.Context) {
 	}
 
 	type TempNote struct {
-		Note       models.NoteItem
-		OldID      uint
-		ParentIDs  []uint
+		Note      models.NoteItem
+		OldID     uint
+		ParentIDs []uint
 	}
 	var importedNotes []TempNote
 	oldToNewIDMap := make(map[uint]uint)
@@ -653,4 +648,3 @@ func (s *SystemApi) ImportMD(c *gin.Context) {
 		"data":    note,
 	})
 }
-

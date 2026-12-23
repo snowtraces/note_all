@@ -158,7 +158,7 @@ func TestLiteralSearchFallbackHandlesTrigramBlindSpots(t *testing.T) {
 	}
 }
 
-func TestFastLiteralEntitySearchSkipsWeakBodyOnlyMatches(t *testing.T) {
+func TestLiteralFallbackRanksMetadataAboveBodyOnlyMatches(t *testing.T) {
 	db := setupTestDB(t)
 	oldDB := global.DB
 	global.DB = db
@@ -190,15 +190,13 @@ func TestFastLiteralEntitySearchSkipsWeakBodyOnlyMatches(t *testing.T) {
 		t.Fatalf("创建测试分片失败: %v", err)
 	}
 
-	results, chunks, ok := fastLiteralEntitySearch("图工程", 4)
-	if !ok {
-		t.Fatal("标题/摘要强字面命中应启用检索快车道")
+	scores := make(map[uint]float32)
+	applyLiteralSearchFallback([]string{"图工程"}, false, scores)
+	if scores[strong.ID] < 3 {
+		t.Fatalf("标题/摘要强字面命中应获得高分, got=%v", scores[strong.ID])
 	}
-	if len(results) != 1 || results[0].ID != strong.ID {
-		t.Fatalf("快车道应只返回强命中笔记, got=%v", extractResultIDs(results))
-	}
-	if len(chunks[strong.ID]) == 0 {
-		t.Fatal("快车道应返回按查询排序的命中分片")
+	if scores[weak.ID] >= 3 {
+		t.Fatalf("仅正文弱命中不应被当作强字面命中, got=%v", scores[weak.ID])
 	}
 }
 

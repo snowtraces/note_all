@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"log"
 	"sync"
 )
@@ -72,9 +73,11 @@ func (r *SkillRegistry) List() []Skill {
 
 type ConflictSkill struct{}
 
-func (s *ConflictSkill) Name() string        { return "conflict_check" }
-func (s *ConflictSkill) Description() string { return "检测笔记之间是否存在矛盾或冲突的信息" }
-func (s *ConflictSkill) Usage() string       { return "{\"doc_ids\": [1, 2, 3]}" }
+func (s *ConflictSkill) Name() string { return "conflict_check" }
+func (s *ConflictSkill) Description() string {
+	return "检测笔记之间是否存在矛盾或冲突的信息"
+}
+func (s *ConflictSkill) Usage() string { return "{\"doc_ids\": [1, 2, 3]}" }
 
 func (s *ConflictSkill) Execute(params map[string]interface{}) (ToolResult, error) {
 	// 这里可以复用 ToolExecutor 的逻辑或直接实现
@@ -128,10 +131,10 @@ func (s *LegacyToolSkill) Usage() string {
 }
 
 func (s *LegacyToolSkill) Execute(params map[string]interface{}) (ToolResult, error) {
-	result := s.executor.Execute(&ToolCall{
+	result := s.executor.Execute(context.Background(), &ToolCall{
 		Tool:       s.toolName,
 		Parameters: params,
-	}, nil, nil, nil)
+	}, nil, nil, nil, nil)
 	return result, nil
 }
 

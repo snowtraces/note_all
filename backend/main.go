@@ -68,6 +68,14 @@ func main() {
 	prompt.Init("")
 	service.InitActiveWeixinBots()
 
+	// 启动后后台补全历史笔记缺失的分片与向量；与新增入库的索引任务互斥。
+	go func() {
+		log.Println("[Main] 启动后台分片索引自检与补全...")
+		if err := service.BackfillNoteChunks(); err != nil {
+			log.Printf("[Main] 后台补全分片索引失败: %v", err)
+		}
+	}()
+
 	// 1.1 启动定时任务后台调度轮询器 (使用可取消 context，支持优雅退出)
 	schedulerCtx, schedulerCancel := context.WithCancel(context.Background())
 	go service.StartCronScheduler(schedulerCtx)

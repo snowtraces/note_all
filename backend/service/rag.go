@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"note_all_backend/global"
@@ -37,8 +38,19 @@ type ChunkSearchResult struct {
 	Score      float32
 }
 
+var (
+	chunkIndexUpdateMu sync.Mutex
+	chunkBackfillMu    sync.Mutex
+)
+
 // UpdateNoteChunks 生成或更新笔记的分片向量索引
 func UpdateNoteChunks(nID uint) error {
+	chunkIndexUpdateMu.Lock()
+	defer chunkIndexUpdateMu.Unlock()
+	return updateNoteChunksLocked(nID)
+}
+
+func updateNoteChunksLocked(nID uint) error {
 	var note models.NoteItem
 	if err := global.DB.First(&note, nID).Error; err != nil {
 		return err
@@ -107,6 +119,32 @@ func UpdateNoteChunks(nID uint) error {
 
 // BackfillNoteChunks 补全历史笔记的分片向量索引
 func BackfillNoteChunks() error {
+	chunkBackfillMu.Lock()
+	defer chunkBackfillMu.Unlock()
+	return backfillNoteChunksLocked()
+}
+
+// RebuildNoteChunkIndex 在串行锁保护下清空并全量重建分片向量索引。
+// 必须与启动补全、增量索引共用同一把锁，避免“刚清空索引但补全被跳过”的空索引状态。
+func RebuildNoteChunkIndex() error {
+	chunkBackfillMu.Lock()
+	defer chunkBackfillMu.Unlock()
+
+	chunkIndexUpdateMu.Lock()
+	deleteEmbeddingsErr := global.DB.Exec("DELETE FROM note_chunk_embeddings").Error
+	deleteChunksErr := global.DB.Exec("DELETE FROM note_chunks").Error
+	chunkIndexUpdateMu.Unlock()
+	if deleteEmbeddingsErr != nil {
+		return fmt.Errorf("清空分片向量失败: %w", deleteEmbeddingsErr)
+	}
+	if deleteChunksErr != nil {
+		return fmt.Errorf("清空分片失败: %w", deleteChunksErr)
+	}
+	return backfillNoteChunksLocked()
+}
+
+func backfillNoteChunksLocked() error {
+
 	var notes []models.NoteItem
 	err := global.DB.Where("status IN ? AND deleted_at IS NULL AND ocr_text != '' AND ocr_text IS NOT NULL",
 		[]string{"analyzed", "done"}).
@@ -116,21 +154,82 @@ func BackfillNoteChunks() error {
 		return err
 	}
 
-	if len(notes) == 0 {
-		log.Printf("[BackfillNoteChunks] 无需补全，所有笔记已有分片索引")
-		return nil
+	if len(notes) > 0 {
+		log.Printf("[BackfillNoteChunks] 发现 %d 条笔记需要补全分片索引...", len(notes))
+		for _, n := range notes {
+			if err := UpdateNoteChunks(n.ID); err != nil {
+				log.Printf("[BackfillNoteChunks] 补全失败 (ID:%d): %v", n.ID, err)
+			} else {
+				log.Printf("[BackfillNoteChunks] 补全成功 (ID:%d)", n.ID)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
 	}
 
-	log.Printf("[BackfillNoteChunks] 发现 %d 条笔记需要补全分片索引...", len(notes))
-	for _, n := range notes {
-		if err := UpdateNoteChunks(n.ID); err != nil {
-			log.Printf("[BackfillNoteChunks] 补全失败 (ID:%d): %v", n.ID, err)
-		} else {
-			log.Printf("[BackfillNoteChunks] 补全成功 (ID:%d)", n.ID)
-		}
-		time.Sleep(100 * time.Millisecond)
+	repaired, failed, repairErr := repairMissingChunkEmbeddings()
+	if repairErr != nil {
+		return repairErr
+	}
+	if len(notes) == 0 && repaired == 0 && failed == 0 {
+		log.Printf("[BackfillNoteChunks] 无需补全，所有分片均已有向量索引")
+	}
+	if failed > 0 {
+		return fmt.Errorf("仍有 %d 条分片向量补全失败", failed)
 	}
 	return nil
+}
+
+// repairMissingChunkEmbeddings 为“已有分片但缺向量”的记录补建 embedding。
+// 旧版补全只检查整篇是否无分片，因此无法修复部分分片写入失败或向量表缺失。
+func repairMissingChunkEmbeddings() (repaired int, failed int, err error) {
+	chunkIndexUpdateMu.Lock()
+	defer chunkIndexUpdateMu.Unlock()
+
+	type missingChunk struct {
+		ID      uint
+		Content string
+	}
+	var missing []missingChunk
+	if err := global.DB.Table("note_chunks AS c").
+		Select("c.id, c.content").
+		Joins("LEFT JOIN note_chunk_embeddings e ON e.chunk_id = c.id").
+		Where("e.id IS NULL").
+		Order("c.id ASC").
+		Scan(&missing).Error; err != nil {
+		return 0, 0, fmt.Errorf("查询缺失向量的分片失败: %w", err)
+	}
+	if len(missing) == 0 {
+		return 0, 0, nil
+	}
+
+	log.Printf("[BackfillNoteChunks] 发现 %d 条分片缺少向量，开始补建...", len(missing))
+	for _, chunk := range missing {
+		vec, embedErr := pkg.GetEmbedding(chunk.Content)
+		if embedErr != nil {
+			log.Printf("[BackfillNoteChunks] 分片向量补建失败 (chunk_id:%d): %v", chunk.ID, embedErr)
+			failed++
+			continue
+		}
+		blob, encodeErr := models.Float32ToBytes(vec)
+		if encodeErr != nil {
+			log.Printf("[BackfillNoteChunks] 分片向量编码失败 (chunk_id:%d): %v", chunk.ID, encodeErr)
+			failed++
+			continue
+		}
+		hash := fmt.Sprintf("%x", sha256.Sum256([]byte(chunk.Content)))
+		if createErr := global.DB.Create(&models.NoteChunkEmbedding{
+			ChunkID:   chunk.ID,
+			Embedding: blob,
+			Hash:      hash,
+		}).Error; createErr != nil {
+			log.Printf("[BackfillNoteChunks] 分片向量保存失败 (chunk_id:%d): %v", chunk.ID, createErr)
+			failed++
+			continue
+		}
+		repaired++
+	}
+	log.Printf("[BackfillNoteChunks] 缺失向量补建完成: repaired=%d, failed=%d", repaired, failed)
+	return repaired, failed, nil
 }
 
 // HybridSearch 单关键词混合检索
@@ -716,16 +815,6 @@ func RAGAskWithHistory(query string, history []ConversationMessage) (string, []S
 
 // BatchHybridSearchWithChunks 分片级混合检索，返回文档结果和命中的分片
 func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, map[uint][]ChunkSearchResult, error) {
-	// 裸实体若已在标题、标签或摘要中精确命中，直接返回字面结果。
-	// 这条快车道避免等待 Embedding 网络调用；仅正文弱命中仍继续走
-	// 向量 + FTS + 标签混合检索，以保留语义召回能力。
-	if len(queries) > 0 {
-		if results, chunks, ok := fastLiteralEntitySearch(queries[0], limit); ok {
-			log.Printf("[BatchHybridSearchWithChunks] 裸实体精确命中，跳过向量检索: results=%d", len(results))
-			return results, chunks, nil
-		}
-	}
-
 	// 1. 分片级向量检索
 	vectorScores := make(map[uint]float32)
 	hitChunks := make(map[uint][]ChunkSearchResult)
@@ -744,7 +833,7 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 					ChunkIndex int     `gorm:"column:chunk_index"`
 					Distance   float32 `gorm:"column:distance"`
 				}
-				global.DB.Raw(`
+				if err := global.DB.Raw(`
 					SELECT nc.id as chunk_id, nc.note_id, nc.content, nc.heading, nc.chunk_index, v.distance
 					FROM vector_full_scan('note_chunk_embeddings', 'embedding', ?, 50) AS v
 					JOIN note_chunk_embeddings AS ce ON ce.id = v.rowid
@@ -752,8 +841,18 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 					JOIN note_items AS n ON n.id = nc.note_id
 					WHERE n.deleted_at IS NULL AND n.status IN ('analyzed', 'done') AND n.is_archived = 0
 					ORDER BY v.distance ASC
-				`, queryBlob).Scan(&vecResults)
+				`, queryBlob).Scan(&vecResults).Error; err != nil {
+					log.Printf("[BatchHybridSearchWithChunks] 向量检索失败: %v", err)
+				}
 				vectorThreshold := vectorAcceptanceThreshold(queries[0])
+				if len(vecResults) > 0 {
+					nearest := make([]string, 0, 6)
+					for i := 0; i < len(vecResults) && i < 6; i++ {
+						nearest = append(nearest, fmt.Sprintf("note=%d dist=%.4f", vecResults[i].NoteID, vecResults[i].Distance))
+					}
+					log.Printf("[BatchHybridSearchWithChunks] 向量原始召回=%d, threshold=%.2f, 最近: %s",
+						len(vecResults), vectorThreshold, strings.Join(nearest, ", "))
+				}
 				for _, r := range vecResults {
 					score := float32(1.0 - float64(r.Distance)/2.0)
 					if score > vectorThreshold {
@@ -909,89 +1008,31 @@ func BatchHybridSearchWithChunks(queries []string, limit int) ([]SearchResult, m
 		results = append(results, res)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		return results[i].Score > results[j].Score
-	})
-
-	if len(results) > limit {
-		results = results[:limit]
-	}
-
-	return results, hitChunks, nil
-}
-
-func fastLiteralEntitySearch(query string, limit int) ([]SearchResult, map[uint][]ChunkSearchResult, bool) {
-	if global.DB == nil || limit <= 0 || !NewIntentAnalyzer().isBareEntityLookup(query) {
-		return nil, nil, false
-	}
-
-	literalScores := make(map[uint]float32)
-	applyLiteralSearchFallback([]string{query}, false, literalScores)
-	if len(literalScores) == 0 {
-		return nil, nil, false
-	}
-
-	// 只有标题、标签或摘要中的强字面命中才走快车道；正文弱命中继续
-	// 完整混合检索，避免跳过可能更相关的语义结果。
-	ids := make([]uint, 0, len(literalScores))
-	for id, score := range literalScores {
-		if score >= 3 {
-			ids = append(ids, id)
-		}
-	}
-	if len(ids) == 0 {
-		return nil, nil, false
-	}
-
-	var notes []models.NoteItem
-	if err := global.DB.Where(
-		"id IN ? AND deleted_at IS NULL AND status IN ? AND is_archived = ?",
-		ids, []string{"analyzed", "done"}, false,
-	).Find(&notes).Error; err != nil {
-		return nil, nil, false
-	}
-
-	results := make([]SearchResult, 0, len(notes))
-	for _, note := range notes {
-		results = append(results, SearchResult{
-			NoteItem: note,
-			Score:    literalScores[note.ID],
-			FtsScore: literalScores[note.ID],
-		})
-	}
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Score == results[j].Score {
-			return results[i].UpdatedAt.After(results[j].UpdatedAt)
-		}
-		return results[i].Score > results[j].Score
-	})
-	if len(results) > limit {
-		results = results[:limit]
-	}
-
-	hitChunks := make(map[uint][]ChunkSearchResult)
+	results = selectRankedUniqueResults(results, limit)
+	keptChunks := make(map[uint][]ChunkSearchResult, len(results))
 	for _, result := range results {
-		var chunks []models.NoteChunk
-		if err := global.DB.Where("note_id = ?", result.ID).
-			Order("chunk_index").Find(&chunks).Error; err != nil {
-			continue
-		}
-		if ranked := rankDocumentChunks(chunks, query); len(ranked) > 0 {
-			hitChunks[result.ID] = ranked
+		if chunks, ok := hitChunks[result.ID]; ok {
+			keptChunks[result.ID] = chunks
 		}
 	}
-	return results, hitChunks, len(results) > 0
+
+	return results, keptChunks, nil
 }
 
-// vectorAcceptanceThreshold 对短实体查询使用更严格的纯向量门槛。
+// vectorAcceptanceThreshold 仅对真正的短实体收紧向量门槛。
 // 短词很容易在向量空间中与不相关文档产生“看似相近”的高分，
-// 例如历史数据中 “Go” 曾召回 A 股投资建议。字面命中由下方
-// literal fallback 保证，因此可以安全收紧短实体的向量阈值。
+// 例如历史数据中 “Go” 曾召回 A 股投资建议。像“提示词写作技巧”这样的
+// 7 字自然语言主题词不应被当作短实体，否则会拒绝全部语义召回结果。
 func vectorAcceptanceThreshold(query string) float32 {
 	normalized := strings.TrimSpace(query)
 	runeCount := len([]rune(normalized))
-	if runeCount > 0 && runeCount <= 12 &&
-		!strings.ContainsAny(normalized, " \t\r\n，。！？!?；;") {
+	if runeCount == 0 {
+		return 0.78
+	}
+	if isASCIIWord(normalized) && runeCount <= 12 {
+		return 0.84
+	}
+	if runeCount <= 3 && !strings.ContainsAny(normalized, " \t\r\n，。！？!?；;") {
 		return 0.84
 	}
 	return 0.78
@@ -999,13 +1040,14 @@ func vectorAcceptanceThreshold(query string) float32 {
 
 // applyLiteralSearchFallback 弥补 FTS5 trigram 对 1-2 字符词无召回的结构性限制。
 // 只对短核心词，或 FTS 完全无结果时的完整短句执行受限 LIKE 扫描。
+// 不再把 jieba 从长查询中切出的任意二字片段单独当作检索词：
+// 例如“提示词写作技巧”会切出“提示”，这会把“风险提示”等弱相关文档误判为强命中。
 func applyLiteralSearchFallback(queries []string, onlyWiki bool, scores map[uint]float32) {
 	if global.DB == nil || len(queries) == 0 {
 		return
 	}
 
 	terms := make([]string, 0)
-	jieba := synonym.GetJieba()
 	for _, query := range queries {
 		query = strings.TrimSpace(strings.ReplaceAll(query, "\"", ""))
 		if query == "" || strings.HasPrefix(query, "#") {
@@ -1014,14 +1056,6 @@ func applyLiteralSearchFallback(queries []string, onlyWiki bool, scores map[uint
 		queryRunes := len([]rune(query))
 		if queryRunes >= 2 && (queryRunes < 3 || len(scores) == 0) {
 			terms = append(terms, query)
-		}
-		if jieba != nil {
-			for _, segment := range jieba.Cut(query, true) {
-				segment = strings.TrimSpace(segment)
-				if len([]rune(segment)) == 2 && !isStopWord(segment) {
-					terms = append(terms, segment)
-				}
-			}
 		}
 	}
 	terms = uniqueStrings(terms)
@@ -1110,4 +1144,107 @@ func escapeLikePattern(value string) string {
 	value = strings.ReplaceAll(value, `%`, `\%`)
 	value = strings.ReplaceAll(value, `_`, `\_`)
 	return value
+}
+
+// selectRankedUniqueResults 对已召回文档按分数稳定排序，过滤正文近重复项后截取 TopN。
+// 同分时优先较新的文档；保留更高分的原文档，避免重复内容占满少量引用名额。
+func selectRankedUniqueResults(results []SearchResult, limit int) []SearchResult {
+	if limit <= 0 || len(results) == 0 {
+		return nil
+	}
+	sort.SliceStable(results, func(i, j int) bool {
+		if results[i].Score == results[j].Score {
+			return results[i].UpdatedAt.After(results[j].UpdatedAt)
+		}
+		return results[i].Score > results[j].Score
+	})
+
+	const minNearDuplicateRunes = 80
+	const nearDuplicateThreshold = 0.88
+
+	type dedupEntry struct {
+		text     string
+		shingles map[string]struct{}
+	}
+	entries := make([]dedupEntry, 0, limit)
+	kept := make([]SearchResult, 0, limit)
+	for _, result := range results {
+		if len(kept) >= limit {
+			break
+		}
+		text := normalizeDedupText(result.OcrText)
+		if text == "" {
+			text = normalizeDedupText(result.AiSummary + "\n" + result.OriginalName)
+		}
+		if text == "" {
+			kept = append(kept, result)
+			entries = append(entries, dedupEntry{})
+			continue
+		}
+
+		runes := []rune(text)
+		var candidateShingles map[string]struct{}
+		if len(runes) >= minNearDuplicateRunes {
+			candidateShingles = runeBigramSet(runes)
+		}
+		duplicate := false
+		for _, entry := range entries {
+			if entry.text == text {
+				duplicate = true
+				break
+			}
+			if candidateShingles == nil || entry.shingles == nil {
+				continue
+			}
+			if shingleJaccard(candidateShingles, entry.shingles) >= nearDuplicateThreshold {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		kept = append(kept, result)
+		entries = append(entries, dedupEntry{text: text, shingles: candidateShingles})
+	}
+	return kept
+}
+
+func normalizeDedupText(text string) string {
+	if text == "" {
+		return ""
+	}
+	return strings.Join(strings.Fields(strings.ToLower(text)), "")
+}
+
+func runeBigramSet(runes []rune) map[string]struct{} {
+	if len(runes) < 2 {
+		return nil
+	}
+	set := make(map[string]struct{}, len(runes)-1)
+	for i := 0; i+1 < len(runes); i++ {
+		set[string(runes[i:i+2])] = struct{}{}
+	}
+	return set
+}
+
+func shingleJaccard(a, b map[string]struct{}) float64 {
+	if len(a) == 0 || len(b) == 0 {
+		return 0
+	}
+	small, large := a, b
+	if len(small) > len(large) {
+		small, large = large, small
+	}
+	inter := 0
+	for shingle := range small {
+		if _, ok := large[shingle]; ok {
+			inter++
+		}
+	}
+	union := len(a) + len(b) - inter
+	if union == 0 {
+		return 0
+	}
+	return float64(inter) / float64(union)
 }

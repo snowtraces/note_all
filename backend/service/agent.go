@@ -108,6 +108,7 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 
 	// 1. 基础协议与 ReAct 规范 (Global Protocol)
 	sb.WriteString(prompt.Get("system_core_protocol", "=== CORE PROTOCOL ===\n...\n"))
+	sb.WriteString("=== CITATION FORMAT ===\nWhen a fact comes from a retrieved note, cite it inline with [[完整笔记标题]] using the exact title shown in the supplied note context. Do not use 《》 or shortened titles as citation markup, and only cite notes you actually used.\n\n")
 
 	// 3. 记录协议 (Record Protocol)
 	sb.WriteString(prompt.Get("system_record_protocol", "=== RECORD PROTOCOL ===\n...\n"))
@@ -131,14 +132,33 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 
 // AgentAsk 提供简化的包级调用，注入 TraceID
 func AgentAsk(ctx context.Context, sessionID uint, query string) (*AgentResponse, error) {
+	return AgentAskStream(ctx, sessionID, query, nil)
+}
+
+// AgentAskStream 与 AgentAsk 相同，但会把最终回答的增量文本实时交给 onToken。
+func AgentAskStream(ctx context.Context, sessionID uint, query string, onToken func(string)) (*AgentResponse, error) {
 	traceID := uuid.New().String()
 	ctx = context.WithValue(ctx, "trace_id", traceID)
-	return defaultAgent.Ask(ctx, sessionID, query)
+	return defaultAgent.ask(ctx, sessionID, query, onToken)
 }
 
 // Ask 执行问答流程（使用 QueryLoop 状态机）
 func (a *Agent) Ask(ctx context.Context, sessionID uint, query string) (*AgentResponse, error) {
+	return a.ask(ctx, sessionID, query, nil)
+}
+
+func (a *Agent) ask(ctx context.Context, sessionID uint, query string, onToken func(string)) (*AgentResponse, error) {
 	requestStartedAt := time.Now()
+	var firstTokenAt time.Time
+	if onToken != nil {
+		userOnToken := onToken
+		onToken = func(delta string) {
+			if firstTokenAt.IsZero() {
+				firstTokenAt = time.Now()
+			}
+			userOnToken(delta)
+		}
+	}
 	traceID, _ := ctx.Value("trace_id").(string)
 	slog.InfoContext(ctx, "========== 开始处理 ==========", "trace_id", traceID)
 	slog.InfoContext(ctx, "会话请求参数", "sessionID", sessionID, "input_len", len([]rune(query)), "trace_id", traceID)
@@ -275,6 +295,7 @@ func (a *Agent) Ask(ctx context.Context, sessionID uint, query string) (*AgentRe
 
 	// 3. 创建 QueryLoop 状态
 	state := NewQueryState(session.ID, session.Messages, session.Context)
+	state.OnToken = onToken
 
 	// 4. 根据意图类型，决定初始工具调用
 	var initialToolCalls []ToolCall
@@ -487,6 +508,15 @@ loop:
 				finalResponse = a.buildResponse(results, toolCallInfos, intent, state.SessionID)
 				break loop
 			}
+			if len(results) > 0 && results[len(results)-1].NeedsConfirmation {
+				finalResponse = a.buildResponse(results, toolCallInfos, intent, state.SessionID)
+				break loop
+			}
+			if hasFinalToolResult(results) {
+				log.Printf("[Agent] 工具已直接产出最终回答，跳过重复 LLM 改写")
+				finalResponse = buildDirectFinalResponse(results, toolCallInfos, intent, state.SessionID)
+				break loop
+			}
 
 			// 清空已执行的工具调用
 			state.ActiveToolCalls = nil
@@ -508,7 +538,7 @@ loop:
 				// 返回部分结果（如果有）
 				if result.Response != nil {
 					// 合并文档引用
-					result.Response.References = buildReferences(extractDocsFromResults(allToolResults))
+					result.Response.References = buildCitedReferences(result.Response.Content, extractDocsFromResults(allToolResults))
 					result.Response.ToolCalls = toolCallInfos
 					result.Response.Intent = string(intent.Type)
 					result.Response.Confidence = intent.Confidence
@@ -519,7 +549,7 @@ loop:
 			if result.Response != nil {
 				finalResponse = result.Response
 				// 合并文档引用（从工具执行结果中提取）
-				finalResponse.References = buildReferences(extractDocsFromResults(allToolResults))
+				finalResponse.References = buildCitedReferences(finalResponse.Content, extractDocsFromResults(allToolResults))
 				finalResponse.ToolCalls = toolCallInfos
 				finalResponse.Intent = string(intent.Type)
 				finalResponse.Confidence = intent.Confidence
@@ -563,8 +593,8 @@ loop:
 		finalResponse = a.buildResponse([]ToolResult{{Output: answer, Documents: results}}, toolCallInfos, intent, state.SessionID)
 	}
 
-	// 9. 更新上下文（使用完整的工具结果，包含 Documents）
-	a.updateContext(session.Context, allToolResults, intent)
+	// 9. 更新上下文：只跟踪回答中实际引用且通过去重的文档，避免未使用候选污染追问。
+	a.updateContext(session.Context, finalResponse.References, intent)
 
 	// 10. 保存对话历史
 	newSessionID, err := a.sessionManager.SaveTurn(session.ID, ConversationMessage{
@@ -600,7 +630,13 @@ loop:
 	log.Printf("[Agent] 会话ID: %d, 意图: %s, 置信度: %.2f", newSessionID, intent.Type, intent.Confidence)
 	log.Printf("[Agent] 引用文档: %d 个, 工具调用: %d 次", len(finalResponse.References), len(finalResponse.ToolCalls))
 	log.Printf("[Agent] 回复长度: %d", len([]rune(finalResponse.Content)))
-	log.Printf("[Agent] 总耗时: duration_ms=%d", time.Since(requestStartedAt).Milliseconds())
+	firstTokenMs := int64(0)
+	if !firstTokenAt.IsZero() {
+		firstTokenMs = firstTokenAt.Sub(requestStartedAt).Milliseconds()
+	}
+	log.Printf("[Agent] 总耗时: duration_ms=%d, llm_ms=%d, first_token_ms=%d, prompt_tokens=%d, completion_tokens=%d, reasoning_tokens=%d, total_tokens=%d",
+		time.Since(requestStartedAt).Milliseconds(), state.TotalLLMDurationMs, firstTokenMs,
+		state.TotalUsage.InputTokens, state.TotalUsage.OutputTokens, state.TotalUsage.ReasoningTokens, state.TotalUsage.TotalTokens)
 
 	// 13. 仅在用户明确表达长期偏好/习惯时异步更新画像，
 	// 避免把普通知识查询误写进长期记忆，也避免每轮额外调用一次 LLM。
@@ -647,24 +683,28 @@ func (a *Agent) executeToolCalls(ctx context.Context, state *QueryState, confirm
 		// 1. 工具调用去重检查
 		if isDuplicateCall(call, state.ExecutedCalls) {
 			log.Printf("[Agent] [警告] 检测到重复工具调用: %s, 参数字段: %s。跳过执行以防止死循环。", call.Tool, summarizeParams(call.Parameters))
-			results = append(results, ToolResult{Output: fmt.Sprintf("错误：检测到重复工具调用 (%s)。请不要反复尝试相同的操作，尝试换个思路或提供更多信息。", call.Tool)})
+			results = append(results, ToolResult{Output: fmt.Sprintf("错误：检测到重复工具调用 (%s)。请不要反复尝试相同的操作，尝试换个思路或提供更多信息。", call.Tool), IsError: true})
 			infos = append(infos, ToolCallInfo{Tool: string(call.Tool)})
 			hasError = true // 标记为错误以触发熔断
 			continue
 		}
 
 		slog.InfoContext(ctx, "执行工具", "tool", call.Tool, "params", summarizeParams(call.Parameters), "trace_id", traceID)
-		result, info := a.toolExecutor.ExecuteWithTiming(i+1, &call, confirmedTools, results, state)
+		result, info := a.toolExecutor.ExecuteWithTiming(ctx, i+1, &call, confirmedTools, results, state, state.OnToken)
 		results = append(results, result)
 		infos = append(infos, info)
 
 		// 记录已执行的工具调用
 		state.ExecutedCalls = append(state.ExecutedCalls, call)
 
-		// 检查是否执行失败，或被权限拦截
-		if strings.Contains(result.Output, "失败") || strings.Contains(result.Output, "权限拒绝") || strings.Contains(result.Output, "需要确认") {
+		// 只认工具执行层返回的结构化状态，绝不检查 AI 正文里是否出现“失败”等业务词。
+		if result.IsError {
 			log.Printf("[Agent] [警告] 工具[%d] 执行被中断或失败: %s", i+1, result.Output)
 			hasError = true
+			break
+		}
+		if result.NeedsConfirmation {
+			log.Printf("[Agent] 工具[%d] (%s) 等待用户确认，非错误", i+1, call.Tool)
 			break
 		}
 		log.Printf("[Agent] 工具[%d] 完成: 耗时%dms, 输出摘要: %q", i+1, info.Duration, truncateOutput(result.Output, 50))
@@ -748,12 +788,11 @@ func (a *Agent) executeMultiStep(subTasks []SubTask, session *ConversationSessio
 			}
 		}
 
-		result, info := a.toolExecutor.ExecuteWithTiming(i+1, &call, nil, nil, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(context.Background(), i+1, &call, nil, nil, nil, nil)
 		results = append(results, result)
 		infos = append(infos, info)
 
-		// 检查是否执行失败（输出包含失败信息）
-		if strings.Contains(result.Output, "失败") || strings.Contains(result.Output, "不存在") {
+		if result.IsError {
 			log.Printf("[Agent] 多步任务 [%d] 执行失败，中断后续步骤", i)
 			break
 		}
@@ -785,7 +824,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 			},
 		}
 
-		result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(context.Background(), 1, &call, nil, nil, nil, nil)
 		return []ToolResult{result}, []ToolCallInfo{info}
 	}
 
@@ -800,7 +839,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 				"queries": rewrite.ExpandedTerms,
 			},
 		}
-		result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(context.Background(), 1, &call, nil, nil, nil, nil)
 		return []ToolResult{result}, []ToolCallInfo{info}
 	}
 
@@ -809,7 +848,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 		Tool:       ToolSearch,
 		Parameters: map[string]interface{}{"query": rewrite.RewrittenQuery},
 	}
-	result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
+	result, info := a.toolExecutor.ExecuteWithTiming(context.Background(), 1, &call, nil, nil, nil, nil)
 	return []ToolResult{result}, []ToolCallInfo{info}
 }
 
@@ -867,8 +906,8 @@ func (a *Agent) buildResponse(toolResults []ToolResult, toolCallInfos []ToolCall
 	// 去重文档
 	uniqueDocs := uniqueSearchResults(allDocs)
 
-	// 构建引用列表
-	references := buildReferences(uniqueDocs)
+	// 构建引用列表：只保留回答中实际通过 [[标题]] 引用的文档。
+	references := buildCitedReferences(content, uniqueDocs)
 
 	return &AgentResponse{
 		Content:    content,
@@ -880,12 +919,50 @@ func (a *Agent) buildResponse(toolResults []ToolResult, toolCallInfos []ToolCall
 	}
 }
 
+func hasFinalToolResult(toolResults []ToolResult) bool {
+	for _, result := range toolResults {
+		if result.Final {
+			return true
+		}
+	}
+	return false
+}
+
+// buildDirectFinalResponse 汇总已由生成类工具直接产出的最终回答。
+// 中间检索摘要不拼入正文，但所有工具涉及的文档仍参与引用筛选。
+func buildDirectFinalResponse(toolResults []ToolResult, toolCallInfos []ToolCallInfo, intent IntentResult, sessionID uint) *AgentResponse {
+	var sb strings.Builder
+	allDocs := make([]SearchResult, 0)
+	for _, result := range toolResults {
+		allDocs = append(allDocs, result.Documents...)
+		if !result.Final {
+			continue
+		}
+		if sb.Len() > 0 {
+			sb.WriteString("\n\n---\n\n")
+		}
+		sb.WriteString(result.Output)
+	}
+	content := sb.String()
+	return &AgentResponse{
+		Content:    content,
+		SessionID:  sessionID,
+		References: buildCitedReferences(content, uniqueSearchResults(allDocs)),
+		Intent:     string(intent.Type),
+		Confidence: intent.Confidence,
+		ToolCalls:  toolCallInfos,
+	}
+}
+
 // updateContext 更新会话上下文
-func (a *Agent) updateContext(context *SessionContext, toolResults []ToolResult, intent IntentResult) {
+func (a *Agent) updateContext(context *SessionContext, refs []ReferenceItem, intent IntentResult) {
+	newDocs := make([]uint, 0, len(refs))
+	for _, ref := range refs {
+		newDocs = append(newDocs, ref.DocumentID)
+	}
 	switch intent.Type {
 	case IntentNewTopic, IntentSearch, IntentMultiStep:
 		// 新话题：替换 ActiveDocuments
-		newDocs := extractDocIDsFromResults(toolResults)
 		if len(newDocs) > 0 {
 			context.ActiveDocuments = newDocs
 			// 提取话题（从第一个文档标题）
@@ -900,7 +977,6 @@ func (a *Agent) updateContext(context *SessionContext, toolResults []ToolResult,
 
 	case IntentFollowUp, IntentClarify:
 		// 追问：追加文档（不替换）
-		newDocs := extractDocIDsFromResults(toolResults)
 		for _, docID := range newDocs {
 			if !containsUint(context.ActiveDocuments, docID) {
 				context.ActiveDocuments = append(context.ActiveDocuments, docID)
@@ -1131,6 +1207,111 @@ func buildReferences(docs []SearchResult) []ReferenceItem {
 		})
 	}
 	return refs
+}
+
+// buildCitedReferences 将检索候选收窄为回答正文中实际提及的笔记。
+// 这样“智能引证”不会把模型未采用的低相关候选一并展示给用户。
+func buildCitedReferences(content string, docs []SearchResult) []ReferenceItem {
+	if content == "" || len(docs) == 0 {
+		return nil
+	}
+	targets := extractCitationTargets(content)
+
+	ranked := selectRankedUniqueResults(append([]SearchResult(nil), docs...), len(docs))
+	cited := make([]SearchResult, 0, len(ranked))
+	for _, doc := range ranked {
+		if documentMatchesAnyCitation(doc, targets, content) {
+			cited = append(cited, doc)
+		}
+	}
+	return buildReferences(cited)
+}
+
+var wikiLinkTargetPattern = regexp.MustCompile(`\[\[([^\[\]]+)\]\]`)
+var quotedTitlePattern = regexp.MustCompile(`《([^《》]+)》`)
+
+func extractCitationTargets(content string) []string {
+	targets := make(map[string]struct{})
+	add := func(raw string) {
+		raw = strings.TrimSpace(raw)
+		raw = strings.TrimPrefix(raw, "note:")
+		if raw != "" {
+			targets[raw] = struct{}{}
+		}
+	}
+	for _, match := range wikiLinkTargetPattern.FindAllStringSubmatch(content, -1) {
+		if len(match) < 2 {
+			continue
+		}
+		for _, part := range strings.Split(match[1], "|") {
+			add(part)
+		}
+	}
+	for _, match := range quotedTitlePattern.FindAllStringSubmatch(content, -1) {
+		if len(match) >= 2 {
+			add(match[1])
+		}
+	}
+	out := make([]string, 0, len(targets))
+	for target := range targets {
+		out = append(out, target)
+	}
+	return out
+}
+
+func normalizeCitationText(text string) string {
+	return strings.Join(strings.Fields(strings.ToLower(strings.TrimSpace(text))), "")
+}
+
+func documentMatchesAnyCitation(doc SearchResult, targets []string, content string) bool {
+	names := []string{normalizeCitationText(doc.OriginalName), normalizeCitationText(doc.AiTitle)}
+	normalizedContent := normalizeCitationText(content)
+	for _, name := range names {
+		if name == "" {
+			continue
+		}
+		// 完整标题直接出现在正文中（不使用引用标记）时也算实际引用。
+		// 仅对较长标题启用，避免“新增文档”这类通用短名误判。
+		if len([]rune(name)) >= 8 && strings.Contains(normalizedContent, name) {
+			return true
+		}
+		for _, rawTarget := range targets {
+			target := normalizeCitationText(rawTarget)
+			if target == "" {
+				continue
+			}
+			if target == name {
+				return true
+			}
+			// 模型有时用标题前缀或简称，如《AI图像生成提示词宝库》。
+			if len([]rune(target)) >= 4 && strings.HasPrefix(name, target) {
+				return true
+			}
+			if len([]rune(target)) >= 4 && citationBigramContainment(target, name) >= 0.6 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func citationBigramContainment(target, name string) float64 {
+	targetRunes, nameRunes := []rune(target), []rune(name)
+	if len(targetRunes) < 2 || len(nameRunes) < 2 {
+		return 0
+	}
+	nameBigrams := runeBigramSet(nameRunes)
+	targetBigrams := runeBigramSet(targetRunes)
+	if len(targetBigrams) == 0 {
+		return 0
+	}
+	matched := 0
+	for bigram := range targetBigrams {
+		if _, ok := nameBigrams[bigram]; ok {
+			matched++
+		}
+	}
+	return float64(matched) / float64(len(targetBigrams))
 }
 
 func cleanQueryForSearch(query string) string {

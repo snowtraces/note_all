@@ -3,8 +3,10 @@ package api
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
@@ -216,7 +218,7 @@ func (a *NoteApi) Search(c *gin.Context) {
 			}
 		}
 	}
-	
+
 	pageStr := c.Query("page")
 	pageSizeStr := c.Query("page_size")
 	page, _ := strconv.Atoi(pageStr)
@@ -240,7 +242,7 @@ func (a *NoteApi) Search(c *gin.Context) {
 		// 必须 Preload Tags，否则前端 renderTags 会报错或显示无标签
 		dbQuery := global.DB.Preload("Tags").Where("status IN ? AND is_archived = ?", []string{"analyzed", "done"}, false)
 		countQuery := global.DB.Model(&models.NoteItem{}).Where("status IN ? AND is_archived = ?", []string{"analyzed", "done"}, false)
-		
+
 		if onlyWiki {
 			dbQuery = dbQuery.Where("is_wiki = ?", true)
 			countQuery = countQuery.Where("is_wiki = ?", true)
@@ -451,6 +453,30 @@ func (a *NoteApi) GetTags(c *gin.Context) {
 type AskQuery struct {
 	Messages  []map[string]string `json:"messages" binding:"required"`
 	SessionID uint                `json:"session_id"`
+	Stream    bool                `json:"stream"`
+}
+
+func resolveReferenceNotes(refs []service.ReferenceItem) []models.NoteItem {
+	references := make([]models.NoteItem, 0, len(refs))
+	for _, ref := range refs {
+		var note models.NoteItem
+		if global.DB.First(&note, ref.DocumentID).Error == nil {
+			references = append(references, note)
+		}
+	}
+	return references
+}
+
+func writeSSEPayload(w gin.ResponseWriter, payload interface{}) error {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+		return err
+	}
+	w.Flush()
+	return nil
 }
 
 // Ask 是 RAG 核心端点：集成多轮对话 Agent
@@ -479,6 +505,53 @@ func (a *NoteApi) Ask(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "未能在上下文中找到用户问题"})
 		return
 	}
+	log.Printf("[AskAPI] 请求模式: stream=%v, session_id=%d, messages=%d, query_len=%d",
+		body.Stream, body.SessionID, len(body.Messages), len([]rune(query)))
+
+	// 流式模式：边生成边通过 SSE 推送增量正文，结束时再发送完整结构化响应。
+	if body.Stream {
+		requestStartedAt := time.Now()
+		w := c.Writer
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, ": connected\n\n")
+		w.Flush()
+
+		clientClosed := false
+		deltaCount := 0
+		response, err := service.AgentAskStream(c.Request.Context(), body.SessionID, query, func(delta string) {
+			if clientClosed || delta == "" {
+				return
+			}
+			if writeErr := writeSSEPayload(w, gin.H{"type": "delta", "content": delta}); writeErr != nil {
+				clientClosed = true
+				return
+			}
+			deltaCount++
+		})
+		if err != nil {
+			log.Printf("[AskAPI] 流式响应异常: deltas=%d, duration_ms=%d, err=%v", deltaCount, time.Since(requestStartedAt).Milliseconds(), err)
+			_ = writeSSEPayload(w, gin.H{"type": "error", "error": "Agent 执行失败: " + err.Error()})
+			return
+		}
+		if clientClosed {
+			return
+		}
+		_ = writeSSEPayload(w, gin.H{
+			"type":       "done",
+			"data":       response.Content,
+			"session_id": response.SessionID,
+			"references": resolveReferenceNotes(response.References),
+			"intent":     response.Intent,
+			"confidence": response.Confidence,
+			"tool_calls": response.ToolCalls,
+		})
+		log.Printf("[AskAPI] 流式响应完成: deltas=%d, duration_ms=%d, session_id=%d", deltaCount, time.Since(requestStartedAt).Milliseconds(), response.SessionID)
+		return
+	}
 
 	// 调用多轮对话 Agent
 	response, err := service.AgentAsk(c.Request.Context(), body.SessionID, query)
@@ -488,13 +561,7 @@ func (a *NoteApi) Ask(c *gin.Context) {
 	}
 
 	// 转换 references 为前端兼容格式
-	var references []models.NoteItem
-	for _, ref := range response.References {
-		var note models.NoteItem
-		if global.DB.First(&note, ref.DocumentID).Error == nil {
-			references = append(references, note)
-		}
-	}
+	references := resolveReferenceNotes(response.References)
 
 	c.JSON(http.StatusOK, gin.H{
 		"data":       response.Content,
@@ -749,6 +816,7 @@ func (a *NoteApi) SaveAppendedSynthesize(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{"message": "追加合并成功"})
 }
+
 // GetNote 获取单条笔记详情 (含标签和完整正文)
 func (a *NoteApi) GetNote(c *gin.Context) {
 	id := c.Param("id")
@@ -1042,4 +1110,3 @@ func (a *NoteApi) GetURLPreview(c *gin.Context) {
 		"url":         urlStr,
 	})
 }
-

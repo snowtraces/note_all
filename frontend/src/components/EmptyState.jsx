@@ -1,25 +1,16 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { BrainCircuit, Sparkles, RefreshCw, FlaskConical, Inbox, ChevronLeft, ChevronRight, CalendarDays } from 'lucide-react';
 import { getSerendipity, generateDailyReview, getLatestReview } from '../api/noteApi';
 import MarkdownRenderer from './MarkdownRenderer';
 import { useTheme } from '../context/ThemeContext';
-import MentionMenu from './MentionMenu';
-import { useMention } from '../hooks/useMention';
+import MentionInput from './MentionInput';
 
 export default function EmptyState({ onAsk, onItemClick, serendipityData, setSerendipityData, labBasket, toggleLabItem }) {
   const { mode } = useTheme();
   const isLight = mode === 'light';
   const [askInput, setAskInput] = useState('');
 
-  const {
-    mentionType,
-    mentionSearchText,
-    inputRef,
-    handleInputChange,
-    handleInputKeyDown,
-    handleSelectMention,
-    setMentionType
-  } = useMention();
+  const askShellRef = useRef(null);
 
   const [page, setPage] = useState(1);
 // ... existing state ...
@@ -84,38 +75,20 @@ export default function EmptyState({ onAsk, onItemClick, serendipityData, setSer
         {/* ================= Ask AI 大搜索框 ================= */}
         <div className="w-full max-w-xl relative group mb-8">
 
-          <div className="relative flex items-center bg-card border border-borderSubtle rounded-2xl px-5 h-[62px] w-full shadow-2xl focus-within:border-primeAccent/50 focus-within:ring-4 focus-within:ring-primeAccent/5 transition-all duration-300">
+          <div ref={askShellRef} className="chat-composer-input relative flex items-center rounded-2xl px-5 min-h-[62px] w-full focus-within:border-primeAccent/50">
             <Sparkles size={18} className="text-primeAccent mr-3 shrink-0 opacity-60 group-focus-within:opacity-100 transition-opacity" />
-            <input
-              ref={inputRef}
-              type="text"
+            <MentionInput
               value={askInput}
-              onChange={(e) => {
-                setAskInput(e.target.value);
-                handleInputChange(e);
+              onChange={setAskInput}
+              onSubmit={(text) => {
+                if (onAsk) onAsk(text);
+                setAskInput('');
               }}
-              onKeyDown={(e) => {
-                handleInputKeyDown(e);
-                if (mentionType) return; // 让 MentionMenu 处理
-                if (e.defaultPrevented) return;
-
-                if (e.key === 'Enter' && !e.nativeEvent.isComposing && askInput.trim()) {
-                  if (onAsk) onAsk(askInput.trim());
-                  setAskInput('');
-                }
-              }}
-              placeholder="向 AI 咨询关于你的笔记内容..."
-              className="flex-1 bg-transparent border-none outline-none text-[15px] text-textPrimary placeholder-textMuted tracking-wide"
+              menuAnchorRef={askShellRef}
+              placeholder="向 AI 咨询你的笔记…  输入 / 调用工具，@ 引用笔记"
+              ariaLabel="向 AI 咨询你的笔记"
+              className="flex-1 min-w-0 bg-transparent border-none py-3 text-[15px] leading-6 text-textPrimary tracking-wide"
             />
-            {mentionType && (
-              <MentionMenu
-                inputRef={inputRef}
-                triggerChar={mentionType}
-                searchText={mentionSearchText}
-                onSelect={(item) => handleSelectMention(item, askInput, setAskInput)}
-                onClose={() => setMentionType(null)}
-              />
-            )}
             {askInput.trim() && (
               <button
                 onClick={() => {

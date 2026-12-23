@@ -94,6 +94,85 @@ export const askAI = async (messages, sessionId = 0) => {
   };
 };
 
+export const askAIStream = async (messages, sessionId = 0, { onDelta, signal } = {}) => {
+  const cleanMessages = messages.map(m => ({ role: m.role, content: m.content }));
+  const res = await request("/api/ask", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "Accept": "text/event-stream",
+    },
+    body: JSON.stringify({ messages: cleanMessages, session_id: sessionId, stream: true }),
+    signal,
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || "Ask AI stream failed");
+  }
+  if (!res.body) {
+    throw new Error("浏览器不支持流式响应");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let streamedContent = "";
+  let finalPayload = null;
+
+  const handleBlock = (block) => {
+    const dataText = block
+      .split(/\r?\n/)
+      .filter(line => line.startsWith("data:"))
+      .map(line => line.slice(5).trimStart())
+      .join("\n");
+    if (!dataText) return;
+
+    let payload;
+    try {
+      payload = JSON.parse(dataText);
+    } catch {
+      return;
+    }
+    if (payload.type === "delta") {
+      const content = payload.content || "";
+      if (content) {
+        streamedContent += content;
+        onDelta?.(content);
+      }
+    } else if (payload.type === "done") {
+      finalPayload = payload;
+    } else if (payload.type === "error") {
+      throw new Error(payload.error || "AI 回答生成失败");
+    }
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() || "";
+    for (const block of blocks) {
+      handleBlock(block);
+    }
+  }
+  buffer += decoder.decode();
+  if (buffer.trim()) {
+    handleBlock(buffer);
+  }
+  if (!finalPayload) {
+    throw new Error("AI 流式响应提前结束，请重试");
+  }
+  return {
+    answer: finalPayload.data ?? streamedContent,
+    session_id: finalPayload.session_id,
+    references: finalPayload.references || [],
+    intent: finalPayload.intent,
+    confidence: finalPayload.confidence,
+    tool_calls: finalPayload.tool_calls || [],
+  };
+};
+
 export const getChatSessions = async () => {
   const res = await request('/api/chat/sessions');
   const data = await res.json();
@@ -262,4 +341,3 @@ export const saveAppendedNote = async (wikiId, ids, content) => {
   const data = await res.json();
   return data.data;
 };
-

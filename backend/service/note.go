@@ -169,6 +169,8 @@ func extractContentFromStorage(note *models.NoteItem) (markdownText, title, summ
 	return markdownText, title, summary, tags, nil
 }
 
+var sniffWikiConceptsBackground = SniffWikiConceptsBackground
+
 // performFullAnalysis 封装了 OCR -> VLM 兜底 -> LLM 提炼的全链路逻辑
 func performFullAnalysis(nID uint, templateID uint) {
 	log.Printf("[AI全链路作业] 开始为数据包 (ID:%d) 启动识别与提炼...\n", nID)
@@ -254,8 +256,12 @@ func performFullAnalysis(nID uint, templateID uint) {
 	syncTags(nID, tags)
 	syncLinks(nID, markdownText)
 
+	// 全文分析是所有入库链路的统一出口：正文就绪后立即异步生成分片向量，
+	// 确保后续 RAG 能参与向量召回，而不是只能靠全文兜底或字面匹配。
+	go UpdateNoteChunks(nID)
+
 	// 新增：触发知识编译嗅探器 (旁路架构，不阻塞主流程)
-	SniffWikiConceptsBackground(nID)
+	sniffWikiConceptsBackground(nID)
 
 	// SSE 通知前端数据变化
 	global.SSEBus.Publish(global.SSERefresh)
@@ -907,8 +913,8 @@ func AppendSynthesizedNote(wikiID string, fragmentIDs []uint, newContent string)
 
 	// 4. 更新正文、状态（等待重新提炼）、文件大小
 	updates := map[string]interface{}{
-		"ocr_text": newContent,
-		"status":   "pending",
+		"ocr_text":  newContent,
+		"status":    "pending",
 		"file_size": int64(len(newContent)),
 	}
 	if err := global.DB.Model(&models.NoteItem{}).Where("id = ?", wiki.ID).Updates(updates).Error; err != nil {
@@ -938,4 +944,3 @@ func SyncLinks(nID uint, text string) {
 func PerformFullAnalysis(nID uint, templateID uint) {
 	performFullAnalysis(nID, templateID)
 }
-

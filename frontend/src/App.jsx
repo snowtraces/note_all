@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import 'katex/dist/katex.min.css';
 import './index.css';
 import { BookOpen } from 'lucide-react';
-import { getTrash, searchNotes, deleteNote, restoreNote, uploadNote, createTextNote, updateNoteText, updateNoteStatus, askAI, getChatMessages, batchArchiveNotes, getNote, synthesizeNotes, saveSynthesizedNote, appendSynthesizedNotes, saveAppendedNote } from './api/noteApi';
+import { getTrash, searchNotes, deleteNote, restoreNote, uploadNote, createTextNote, updateNoteText, updateNoteStatus, askAIStream, getChatMessages, batchArchiveNotes, getNote, synthesizeNotes, saveSynthesizedNote, appendSynthesizedNotes, saveAppendedNote } from './api/noteApi';
 import { promptPresets } from './constants/promptPresets';
 import { useSSE } from './hooks/useSSE';
 import { useHistoryRouter } from './hooks/useHistoryRouter';
@@ -24,8 +24,7 @@ import PublicSharePage from './components/PublicSharePage';
 import ImageGenView from './components/ImageGenView';
 import ToastContainer from './components/ToastContainer';
 import SaveConfirmModal from './components/SaveConfirmModal';
-import MentionMenu from './components/MentionMenu';
-import { useMention } from './hooks/useMention';
+import MentionInput from './components/MentionInput';
 import { checkAuth } from './api/authApi';
 import LinkPreviewPortal from './components/LinkPreviewPortal';
 import useLinkPreview from './hooks/useLinkPreview';
@@ -209,16 +208,6 @@ function AppContent() {
   const [followUpInput, setFollowUpInput] = useState('');
 
   const {
-    mentionType,
-    mentionSearchText,
-    inputRef: followUpRef,
-    handleInputChange: handleFollowUpChange,
-    handleInputKeyDown: handleFollowUpKeyDown,
-    handleSelectMention: handleFollowUpSelect,
-    setMentionType: setFollowUpMentionType
-  } = useMention();
-
-  const {
     visible: previewVisible,
     loading: previewLoading,
     data: previewData,
@@ -283,7 +272,7 @@ function AppContent() {
   });
 
   useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    chatEndRef.current?.scrollIntoView({ behavior: askLoading ? 'auto' : 'smooth' });
   }, [chatHistory, askLoading]);
 
   // Auth check on mount
@@ -507,15 +496,148 @@ function AppContent() {
     setChatHistory(updatedHistory);
     setAskLoading(true);
 
+    // 网络到达的 token 往往成簇突发；这里用独立节奏器按字符匀速揭示。
+    // 缓冲越厚揭示越快，既避免整段突然跳出，也不会明显落后于模型输出。
+    const STREAM_TICK_MS = 45;
+    let receivedText = '';
+    let targetChars = [];
+    let revealedCount = 0;
+    let revealTimer = null;
+    let finalPayload = null;
+    let finalized = false;
+    let hadDelta = false;
+    let resolveReveal;
+    const revealFinished = new Promise(resolve => { resolveReveal = resolve; });
+
+    const stopRevealTimer = () => {
+      if (revealTimer) {
+        clearInterval(revealTimer);
+        revealTimer = null;
+      }
+    };
+
+    const appendVisibleText = (chunk) => {
+      if (!chunk) return;
+      setChatHistory(prev => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        if (last?.role === 'assistant' && last.streaming) {
+          next[next.length - 1] = { ...last, content: last.content + chunk };
+        } else {
+          next.push({ role: 'assistant', content: chunk, references: [], streaming: true });
+        }
+        return next;
+      });
+    };
+
+    const finalizeStream = () => {
+      if (finalized) return;
+      finalized = true;
+      stopRevealTimer();
+      const payload = finalPayload;
+      setChatHistory(prev => {
+        const next = [...prev];
+        const last = next[next.length - 1];
+        const finalMessage = {
+          role: 'assistant',
+          content: payload.answer,
+          references: payload.references || [],
+        };
+        if (last?.role === 'assistant' && last.streaming) {
+          next[next.length - 1] = finalMessage;
+        } else {
+          next.push(finalMessage);
+        }
+        return next;
+      });
+      setCurrentSessionId(payload.session_id);
+      setAskLoading(false);
+      resolveReveal?.();
+    };
+
+    const tickReveal = () => {
+      if (finalized) return;
+      const total = targetChars.length;
+      const backlog = total - revealedCount;
+      if (backlog <= 0) {
+        if (finalPayload) finalizeStream();
+        return;
+      }
+      // 流式阶段保持平稳；收到 done 后温和加速，把剩余尾文顺滑送完。
+      const baseSpeed = finalPayload ? 130 : 82;
+      const speed = Math.min(
+        finalPayload ? 320 : 240,
+        Math.max(baseSpeed, baseSpeed + backlog * (finalPayload ? 2.4 : 1.9)),
+      );
+      const step = Math.min(backlog, Math.max(1, Math.round(speed * STREAM_TICK_MS / 1000)));
+      const chunk = targetChars.slice(revealedCount, revealedCount + step).join('');
+      revealedCount += step;
+      appendVisibleText(chunk);
+      if (finalPayload && revealedCount >= total) {
+        finalizeStream();
+      }
+    };
+
+    const ensureRevealTimer = () => {
+      if (!revealTimer && !finalized) {
+        revealTimer = setInterval(tickReveal, STREAM_TICK_MS);
+      }
+    };
+
+    const syncTarget = (text) => {
+      receivedText = text;
+      targetChars = Array.from(text);
+    };
+
     try {
-      const { answer, session_id, references } = await askAI(updatedHistory, activeSessionId);
-      setChatHistory([...updatedHistory, { role: 'assistant', content: answer, references }]);
-      setCurrentSessionId(session_id);
+      const result = await askAIStream(updatedHistory, activeSessionId, {
+        onDelta: (delta) => {
+          if (!delta) return;
+          hadDelta = true;
+          syncTarget(receivedText + delta);
+          ensureRevealTimer();
+        },
+      });
+      finalPayload = result;
+
+      if (!hadDelta || !receivedText) {
+        // 权限确认等非生成型回复没有 token 流，直接显示完整结果。
+        finalizeStream();
+      } else if (result.answer.startsWith(receivedText)) {
+        // 正常回答与已收流一致；生成并自动保存时，尾部确认文案追加到同一节奏中揭示。
+        syncTarget(result.answer);
+        ensureRevealTimer();
+      } else {
+        // 极少数后端合并结果与流式片段不一致时，以最终权威结果为准。
+        finalizeStream();
+      }
+      await revealFinished;
     } catch (e) {
-      console.error(e);
-      setChatHistory([...updatedHistory, { role: 'assistant', content: "AI 思考时遇到了错误: " + e.message }]);
+      if (!finalized) {
+        finalized = true;
+        stopRevealTimer();
+        console.error(e);
+        const errorText = "AI 思考时遇到了错误: " + e.message;
+        setChatHistory(prev => {
+          const next = [...prev];
+          const last = next[next.length - 1];
+          const partial = receivedText || (last?.role === 'assistant' && last.streaming ? last.content : '');
+          const errorMessage = {
+            role: 'assistant',
+            content: partial ? `${partial}\n\n> ${errorText}` : errorText,
+            references: [],
+          };
+          if (last?.role === 'assistant' && last.streaming) {
+            next[next.length - 1] = errorMessage;
+          } else {
+            next.push(errorMessage);
+          }
+          return next;
+        });
+        setAskLoading(false);
+        resolveReveal?.();
+      }
     }
-    setAskLoading(false);
   };
 
   const loadChatSession = async (id) => {
@@ -844,7 +966,7 @@ function AppContent() {
 
           {!selectedItem && viewMode !== 'graph' && viewMode !== 'image_gen' && (
             chatHistory.length > 0 && viewMode === 'chats' ? (
-              <div className="w-full h-full flex flex-col bg-sidebar">
+              <div className="relative w-full h-full flex flex-col overflow-hidden bg-sidebar">
                 {/* 顶栏 */}
                 <div className="flex items-center justify-between px-4 md:px-10 py-4 md:py-5 border-b bg-bgSubtle border-borderSubtle backdrop-blur shrink-0 z-20">
                   <div className="flex items-center gap-2 md:gap-3">
@@ -868,8 +990,8 @@ function AppContent() {
                 </div>
 
                 {/* 对话流 */}
-                <div className="flex-1 overflow-y-auto custom-scrollbar p-4 md:p-10">
-                  <div className="max-w-3xl mx-auto flex flex-col gap-6 md:gap-10">
+                <div className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-4 pb-20 md:px-10 md:pt-7 md:pb-24">
+                  <div className="max-w-6xl mx-auto flex flex-col gap-6 md:gap-8">
                     {chatHistory.map((chat, idx) => {
                       const isConfirmMessage = chat.role === 'assistant' && chat.content.includes('需要确认：工具');
                       const isUserConfirm = chat.role === 'user' && (chat.content.startsWith('[[confirm:') || chat.content.startsWith('[[session_confirm:'));
@@ -905,7 +1027,7 @@ function AppContent() {
                               <UserConfirmCard content={chat.content} />
                             ) : (
                               <>
-                                <MarkdownRenderer content={chat.content} />
+                                <MarkdownRenderer content={chat.content} references={chat.references} streaming={chat.streaming} />
                                 {chat.references && chat.references.length > 0 && (
                                   <CitationsSection 
                                     references={chat.references} 
@@ -919,7 +1041,7 @@ function AppContent() {
                       );
                     })}
 
-                    {askLoading && (
+                    {askLoading && !(chatHistory[chatHistory.length - 1]?.role === 'assistant' && chatHistory[chatHistory.length - 1]?.streaming) && (
                       <div className="flex items-start">
                         <div className="border rounded-2xl rounded-tl-none px-6 py-4 animate-pulse bg-bgSubtle border-borderSubtle">
                           <div className="flex gap-1.5 items-center">
@@ -934,40 +1056,20 @@ function AppContent() {
                   </div>
                 </div>
 
-                {/* 底部追问输入框 */}
-                <div className="p-4 md:p-8 md:pb-12 shrink-0 bg-bgSubtle">
-                  <div className="max-w-3xl mx-auto relative">
-                    <input
-                      ref={followUpRef}
-                      type="text"
+                {/* 底部追问输入框：悬浮于内容流之上，不占据独立底栏高度 */}
+                <div className="pointer-events-none absolute inset-x-0 bottom-0 z-30 bg-gradient-to-t from-sidebar via-sidebar/90 to-transparent px-4 pb-4 pt-4 md:px-10 md:pb-5">
+                  <div className="max-w-6xl mx-auto relative pointer-events-auto">
+                    <MentionInput
                       value={followUpInput}
-                      placeholder="继续追问 AI..."
+                      onChange={setFollowUpInput}
+                      onSubmit={(text) => {
+                        executeAskAI(text);
+                        setFollowUpInput('');
+                      }}
+                      placeholder="继续追问 AI…  输入 / 调用工具，@ 引用笔记"
                       disabled={askLoading}
-                      onChange={(e) => {
-                        setFollowUpInput(e.target.value);
-                        handleFollowUpChange(e);
-                      }}
-                      onKeyDown={(e) => {
-                        handleFollowUpKeyDown(e);
-                        if (mentionType) return;
-                        if (e.defaultPrevented) return;
-
-                        if (e.key === 'Enter' && !e.nativeEvent.isComposing && followUpInput.trim()) {
-                          executeAskAI(followUpInput.trim());
-                          setFollowUpInput('');
-                        }
-                      }}
-                      className="w-full border rounded-2xl px-6 py-3 md:py-4 text-sm focus:outline-none focus:border-primeAccent/50 transition-all bg-bgSubtle border-borderSubtle text-textPrimary placeholder-textMuted"
+                      className="w-full chat-composer-input rounded-2xl px-4 py-3 md:px-5 text-sm text-textPrimary"
                     />
-                    {mentionType && (
-                      <MentionMenu
-                        inputRef={followUpRef}
-                        triggerChar={mentionType}
-                        searchText={mentionSearchText}
-                        onSelect={(item) => handleFollowUpSelect(item, followUpInput, setFollowUpInput)}
-                        onClose={() => setFollowUpMentionType(null)}
-                      />
-                    )}
                   </div>
                 </div>
               </div>

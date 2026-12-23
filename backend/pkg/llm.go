@@ -1,7 +1,9 @@
 package pkg
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -414,10 +416,239 @@ func AskAIWithConfig(messages []map[string]string, systemPrompt string, maxToken
 	return content, nil
 }
 
+// LLMUsage 大模型调用实际返回的 token 统计。
+type LLMUsage struct {
+	PromptTokens     int
+	CompletionTokens int
+	TotalTokens      int
+	ReasoningTokens  int
+}
+
+// LLMStreamResult 流式调用结果与可观测指标。
+type LLMStreamResult struct {
+	Content      string
+	FinishReason string
+	Usage        LLMUsage
+	TTFT         time.Duration
+	Duration     time.Duration
+}
+
+// AskAIStreamWithConfig 以 OpenAI SSE 协议流式调用大模型，并在生成过程中回调增量文本。
+// onDelta 只接收最终回答 content，不转发模型内部 reasoning_content。
+func AskAIStreamWithConfig(
+	ctx context.Context,
+	messages []map[string]string,
+	systemPrompt string,
+	maxTokensOverride int,
+	onDelta func(string),
+) (result LLMStreamResult, err error) {
+	startedAt := time.Now()
+	defer func() { result.Duration = time.Since(startedAt) }()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	finalMessages := make([]map[string]string, 0, len(messages)+1)
+	finalMessages = append(finalMessages, map[string]string{
+		"role":    "system",
+		"content": systemPrompt,
+	})
+	finalMessages = append(finalMessages, messages...)
+
+	maxTokens := global.Config.LlmMaxOutputTokens
+	if maxTokens <= 0 {
+		maxTokens = 384000
+	}
+	if maxTokensOverride > 0 {
+		maxTokens = maxTokensOverride
+	}
+	payload := map[string]interface{}{
+		"model":                 global.Config.LlmModelID,
+		"messages":              finalMessages,
+		"stream":                true,
+		"stream_options":        map[string]interface{}{"include_usage": true},
+		"temperature":           0.7,
+		"top_p":                 0.8,
+		"max_completion_tokens": maxTokens,
+	}
+	payloadBytes, err := json.Marshal(payload)
+	if err != nil {
+		return result, fmt.Errorf("构建 LLM JSON payload 失败: %v", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, global.Config.LlmApiUrl, bytes.NewBuffer(payloadBytes))
+	if err != nil {
+		return result, fmt.Errorf("构建 LLM POST 请求失败: %v", err)
+	}
+	req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", global.Config.LlmApiToken))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+
+	client := &http.Client{Timeout: 120 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return result, fmt.Errorf("请求 LLM 流式 API 报错: %v", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(resp.Body)
+		errMsg := string(body)
+		if strings.Contains(errMsg, "prompt too long") ||
+			strings.Contains(errMsg, "context_length_exceeded") ||
+			strings.Contains(errMsg, "too long") ||
+			resp.StatusCode == 400 && strings.Contains(errMsg, "length") {
+			return result, &LLMError{Type: ErrorPromptTooLong, Message: errMsg}
+		}
+		return result, fmt.Errorf("LLM API HTTP 状态码异常: %d, Message: %s", resp.StatusCode, errMsg)
+	}
+
+	// 少数兼容网关会忽略 stream=true，直接返回普通 JSON。
+	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr != nil {
+			return result, fmt.Errorf("读取响应失败: %v", readErr)
+		}
+		var resData struct {
+			Choices []struct {
+				Message struct {
+					Content string `json:"content"`
+				} `json:"message"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+				TotalTokens      int `json:"total_tokens"`
+			} `json:"usage"`
+		}
+		if unmarshalErr := json.Unmarshal(body, &resData); unmarshalErr != nil {
+			return result, fmt.Errorf("反序列化 LLM 响应 json 失败: %v", unmarshalErr)
+		}
+		if len(resData.Choices) == 0 {
+			return result, fmt.Errorf("大模型没有返回有效的提炼结果")
+		}
+		result.Content = resData.Choices[0].Message.Content
+		result.FinishReason = resData.Choices[0].FinishReason
+		result.Usage = LLMUsage{
+			PromptTokens:     resData.Usage.PromptTokens,
+			CompletionTokens: resData.Usage.CompletionTokens,
+			TotalTokens:      resData.Usage.TotalTokens,
+		}
+		if result.Content != "" {
+			result.TTFT = time.Since(startedAt)
+			if onDelta != nil {
+				onDelta(result.Content)
+			}
+		}
+		if isLengthFinishReason(result.FinishReason) {
+			return result, &LLMError{Type: ErrorMaxTokens, Message: "输出被截断", PartialContent: result.Content}
+		}
+		return result, nil
+	}
+
+	type usagePayload struct {
+		PromptTokens            int `json:"prompt_tokens"`
+		CompletionTokens        int `json:"completion_tokens"`
+		TotalTokens             int `json:"total_tokens"`
+		ReasoningTokens         int `json:"reasoning_tokens"`
+		CompletionTokensDetails *struct {
+			ReasoningTokens int `json:"reasoning_tokens"`
+		} `json:"completion_tokens_details"`
+	}
+	type streamChunk struct {
+		Choices []struct {
+			Delta struct {
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+			} `json:"delta"`
+			FinishReason string `json:"finish_reason"`
+		} `json:"choices"`
+		Usage *usagePayload `json:"usage"`
+		Error *struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	var content strings.Builder
+	sawDone := false
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 2*1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, ":") || strings.HasPrefix(line, "event:") {
+			continue
+		}
+		data := ""
+		if strings.HasPrefix(line, "data:") {
+			data = strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		} else if strings.HasPrefix(line, "{") {
+			data = line
+		} else {
+			continue
+		}
+		if data == "" {
+			continue
+		}
+		if data == "[DONE]" {
+			sawDone = true
+			break
+		}
+		var chunk streamChunk
+		if unmarshalErr := json.Unmarshal([]byte(data), &chunk); unmarshalErr != nil {
+			// 单条不完整/非协议心跳不终止整个流，继续读取后续数据。
+			continue
+		}
+		if chunk.Error != nil && chunk.Error.Message != "" {
+			result.Content = content.String()
+			return result, fmt.Errorf("LLM stream error: %s", chunk.Error.Message)
+		}
+		if chunk.Usage != nil {
+			result.Usage.PromptTokens = chunk.Usage.PromptTokens
+			result.Usage.CompletionTokens = chunk.Usage.CompletionTokens
+			result.Usage.TotalTokens = chunk.Usage.TotalTokens
+			result.Usage.ReasoningTokens = chunk.Usage.ReasoningTokens
+			if chunk.Usage.CompletionTokensDetails != nil {
+				result.Usage.ReasoningTokens = chunk.Usage.CompletionTokensDetails.ReasoningTokens
+			}
+		}
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != "" {
+				result.FinishReason = choice.FinishReason
+			}
+			if choice.Delta.Content == "" {
+				continue
+			}
+			if result.TTFT == 0 {
+				result.TTFT = time.Since(startedAt)
+			}
+			content.WriteString(choice.Delta.Content)
+			if onDelta != nil {
+				onDelta(choice.Delta.Content)
+			}
+		}
+	}
+	result.Content = content.String()
+	if scanErr := scanner.Err(); scanErr != nil {
+		return result, fmt.Errorf("读取 LLM 流失败: %v", scanErr)
+	}
+	if !sawDone && result.FinishReason == "" {
+		return result, fmt.Errorf("LLM 流式响应提前结束，未收到完成标记")
+	}
+	if isLengthFinishReason(result.FinishReason) {
+		return result, &LLMError{Type: ErrorMaxTokens, Message: "输出被截断", PartialContent: result.Content}
+	}
+	return result, nil
+}
+
+func isLengthFinishReason(reason string) bool {
+	return reason == "length" || reason == "max_tokens"
+}
+
 // LLMError 大模型错误类型
 type LLMError struct {
-	Type          LLMErrorType
-	Message       string
+	Type           LLMErrorType
+	Message        string
 	PartialContent string // 截断时的部分内容
 }
 
@@ -458,8 +689,6 @@ func GetPartialContent(err error) string {
 	}
 	return llmErr.PartialContent
 }
-
-
 
 // GetEmbedding 调用大模型 Embedding 接口获取文本向量
 func GetEmbedding(text string) ([]float32, error) {

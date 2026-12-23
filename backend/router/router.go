@@ -18,7 +18,7 @@ func SetupRouter() *gin.Engine {
 	r := gin.Default()
 	r.Use(gzip.Gzip(gzip.DefaultCompression,
 		gzip.WithExcludedExtensions([]string{".png", ".jpg", ".jpeg", ".gif", ".webp", ".ico", ".svg", ".woff2"}),
-		gzip.WithExcludedPaths([]string{"/api/stream", "/sse", "/message"}),
+		gzip.WithExcludedPaths([]string{"/api/stream", "/api/ask", "/api/ai/ask", "/sse", "/message"}),
 	))
 	// CORS 中间件
 	r.Use(func(c *gin.Context) {
@@ -87,7 +87,7 @@ func SetupRouter() *gin.Engine {
 
 	// 1. 公开接口 (不需要鉴权)
 	r.POST("/api/auth/login", authApi.Login)
-	r.GET("/api/pub/share/:id", shareApi.GetPublicShare) // 这里是真正的公开分享端点
+	r.GET("/api/pub/share/:id", shareApi.GetPublicShare)   // 这里是真正的公开分享端点
 	r.GET("/api/server/addresses", serverApi.GetAddresses) // 获取服务器可用地址列表
 
 	noteApi := new(api.NoteApi)
@@ -220,7 +220,6 @@ func SetupRouter() *gin.Engine {
 		apiGroup.GET("/system/export/zip", systemApi.ExportZip)
 		apiGroup.POST("/system/import/zip", systemApi.ImportZip)
 		apiGroup.POST("/system/import/md", systemApi.ImportMD)
-
 
 		// 12. 定时任务及网页匹配规则管理 (Phase E1)
 		cronApi := new(api.CronApi)

@@ -51,6 +51,9 @@ type QueryState struct {
 	ToolResults           []ToolResult          // 累积的工具结果（含文档数据）
 	ExecutedCalls         []ToolCall            // 已执行的工具调用记录（用于去重）
 	PersistedMessageCount int                   // 本轮开始时已持久化的消息数量
+	OnToken               func(string)          // 流式回答增量回调（可为 nil）
+	TotalLLMDurationMs    int64                 // 本轮所有 LLM 调用耗时
+	TotalUsage            TokenUsage            // 本轮所有 LLM 调用实际 usage
 }
 
 // NewQueryState 创建初始状态
@@ -107,10 +110,17 @@ func QueryLoop(ctx context.Context, state *QueryState, query string, systemPromp
 
 	// 3. 调用 LLM（带流式处理，传入文档上下文）
 	log.Printf("[QueryLoop] 调用 LLM...")
-	llmResult := callLLMWithStreaming(messages, systemPrompt)
+	llmResult := callLLMWithStreaming(ctx, state, messages, systemPrompt)
+	state.TotalLLMDurationMs += llmResult.DurationMs
+	state.TotalUsage.InputTokens += llmResult.Usage.InputTokens
+	state.TotalUsage.OutputTokens += llmResult.Usage.OutputTokens
+	state.TotalUsage.TotalTokens += llmResult.Usage.TotalTokens
+	state.TotalUsage.ReasoningTokens += llmResult.Usage.ReasoningTokens
 
 	// 4. 处理 LLM 响应
-	log.Printf("[QueryLoop] LLM 响应: stop_reason=%s, output_len=%d", llmResult.StopReason, len(llmResult.Output))
+	log.Printf("[QueryLoop] LLM 响应: stop_reason=%s, output_len=%d, duration_ms=%d, ttft_ms=%d, prompt_tokens=%d, completion_tokens=%d, reasoning_tokens=%d, total_tokens=%d",
+		llmResult.StopReason, len(llmResult.Output), llmResult.DurationMs, llmResult.TTFTMs,
+		llmResult.Usage.InputTokens, llmResult.Usage.OutputTokens, llmResult.Usage.ReasoningTokens, llmResult.Usage.TotalTokens)
 	switch llmResult.StopReason {
 	case StopReasonNormal:
 		// 正常完成，构建响应
@@ -144,13 +154,16 @@ type LLMResult struct {
 	ToolCalls  []ToolCall // 工具调用请求
 	Usage      TokenUsage // Token 使用量
 	Error      error      // 错误信息
+	TTFTMs     int64      // 首 token 延迟
+	DurationMs int64      // 本次 LLM 调用总耗时
 }
 
 // TokenUsage Token 使用统计
 type TokenUsage struct {
-	InputTokens  int
-	OutputTokens int
-	TotalTokens  int
+	InputTokens     int
+	OutputTokens    int
+	TotalTokens     int
+	ReasoningTokens int
 }
 
 // shouldProactiveCompact 检查是否需要 proactive compact
@@ -404,7 +417,7 @@ func buildDocumentContext(toolResults []ToolResult) string {
 	return BuildRAGContext(allDocs)
 }
 
-func callLLMWithStreaming(messages []ConversationMessage, systemPrompt string) LLMResult {
+func callLLMWithStreaming(ctx context.Context, state *QueryState, messages []ConversationMessage, systemPrompt string) LLMResult {
 	// 转换消息格式
 	llmMessages := make([]map[string]string, 0)
 	for _, msg := range messages {
@@ -427,23 +440,54 @@ func callLLMWithStreaming(messages []ConversationMessage, systemPrompt string) L
 	estimatedInputTokens := inputChars / 2 // 中文约 2 字符/token
 	log.Printf("[QueryLoop] LLM 输入估算: %d chars ≈ %d tokens", inputChars, estimatedInputTokens)
 
-	output, err := callLLM(llmMessages, systemPrompt)
+	var onDelta func(string)
+	var gate *streamingTokenGate
+	// 没有工具结果的轮次可能是模型决定是否发起 ReAct 工具调用的中间轮：
+	// 在确认输出形态前不推送任何 token，避免把 Action/Thought 或中间说明暴露给用户。
+	// 已有工具结果后的最终回答才进入流式门控。
+	if state != nil && state.OnToken != nil && len(state.ToolResults) > 0 {
+		gate = newStreamingTokenGate(state.OnToken)
+		onDelta = gate.Write
+	}
+	streamResult, err := pkg.AskAIStreamWithConfig(ctx, llmMessages, systemPrompt, 8192, onDelta)
+	if gate != nil {
+		gate.Flush()
+	}
+	output := streamResult.Content
 
 	// 计算输出 token 估算
 	estimatedOutputTokens := utf8.RuneCountInString(output) / 2
 	log.Printf("[QueryLoop] LLM 输出估算: %d chars ≈ %d tokens", utf8.RuneCountInString(output), estimatedOutputTokens)
 
+	usage := TokenUsage{
+		InputTokens:     streamResult.Usage.PromptTokens,
+		OutputTokens:    streamResult.Usage.CompletionTokens,
+		TotalTokens:     streamResult.Usage.TotalTokens,
+		ReasoningTokens: streamResult.Usage.ReasoningTokens,
+	}
+	durationMs := streamResult.Duration.Milliseconds()
+	ttftMs := streamResult.TTFT.Milliseconds()
 	if err != nil {
 		if pkg.IsLLMError(err, pkg.ErrorMaxTokens) {
+			partial := pkg.GetPartialContent(err)
+			if partial == "" {
+				partial = output
+			}
 			return LLMResult{
-				Output:     pkg.GetPartialContent(err),
+				Output:     partial,
 				StopReason: StopReasonMaxTokens,
 				Error:      err,
+				Usage:      usage,
+				TTFTMs:     ttftMs,
+				DurationMs: durationMs,
 			}
 		}
 		return LLMResult{
 			StopReason: StopReasonError,
 			Error:      err,
+			Usage:      usage,
+			TTFTMs:     ttftMs,
+			DurationMs: durationMs,
 		}
 	}
 
@@ -455,12 +499,18 @@ func callLLMWithStreaming(messages []ConversationMessage, systemPrompt string) L
 			Output:     output,
 			StopReason: StopReasonToolUse,
 			ToolCalls:  toolCalls,
+			Usage:      usage,
+			TTFTMs:     ttftMs,
+			DurationMs: durationMs,
 		}
 	}
 
 	return LLMResult{
 		Output:     output,
 		StopReason: StopReasonNormal,
+		Usage:      usage,
+		TTFTMs:     ttftMs,
+		DurationMs: durationMs,
 	}
 }
 
@@ -474,11 +524,6 @@ func buildSystemPrompt() string {
 3. 如果文档内容能回答问题，直接给出答案，引用具体信息
 4. 如果文档内容不足以回答问题，说明缺少什么信息
 5. 使用简洁、深刻的口吻回复，支持 Markdown 格式`
-}
-
-func callLLM(messages []map[string]string, systemPrompt string) (string, error) {
-	// 临时使用 pkg.AskAI，后续替换为流式版本
-	return callLLMInternal(messages, systemPrompt)
 }
 
 // detectToolCalls 检测 LLM 输出中的工具调用意图 (ReAct 模式)
@@ -683,10 +728,3 @@ func saveConversationTurn(state *QueryState, query string, output string) {
 
 // MaxRecoveryAttempts 最大恢复尝试次数
 const MaxRecoveryAttempts = 3
-
-// callLLMInternal 内部 LLM 调用（独立接口，不依赖 RAG）
-func callLLMInternal(messages []map[string]string, systemPrompt string) (string, error) {
-	// 普通回答无需继承全局可能过大的输出上限；若被截断，QueryLoop
-	// 已有 max_tokens 恢复机制可继续生成。
-	return pkg.AskAIWithConfig(messages, systemPrompt, 8192)
-}
