@@ -294,7 +294,7 @@ func (a *NoteApi) SoftDelete(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "已移至回收站"})
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 }
 
 // Restore 将被逻辑删除的对象恢复
@@ -306,7 +306,7 @@ func (a *NoteApi) Restore(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "已从回收站恢复"})
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 }
 
 // HardDelete 永久销毁（物理删除数据库记录与存储）
@@ -336,7 +336,7 @@ func (a *NoteApi) HardDelete(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"message": "已永久销毁此记录及关联数据"})
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 }
 
 // Trash 获取回收站内的逻辑删除记录
@@ -369,7 +369,7 @@ func (a *NoteApi) BatchArchive(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "操作成功"})
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 }
 
 // generateSnippet 在内存中模拟 FTS5 的 snippet 高亮
@@ -481,7 +481,7 @@ func (a *NoteApi) Ask(c *gin.Context) {
 	}
 
 	// 调用多轮对话 Agent
-	response, err := service.AgentAsk(body.SessionID, query)
+	response, err := service.AgentAsk(c.Request.Context(), body.SessionID, query)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent 执行失败: " + err.Error()})
 		return
@@ -781,7 +781,7 @@ func (a *NoteApi) UpdateStatus(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{"message": "状态更新成功"})
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 }
 
 // UploadImage 接收图片数据（base64），存储并返回storage_id和URL

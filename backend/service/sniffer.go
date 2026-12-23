@@ -104,7 +104,7 @@ func SniffWikiConcepts(noteID uint) error {
 				log.Printf("[嗅探器] 创建 Wiki 关联失败: %v", err)
 			} else {
 				// 发送前端通知（由于关联了新素材，可以立即刷新一下引证列表）
-				global.SSEBus.Publish("wiki_compiled")
+				global.SSEBus.Publish(global.SSEWikiCompiled)
 
 				// 触发增量融合后台任务 (静默更新正文)
 				go UpdateWikiConceptBackground(existingWiki.ID, noteID)
@@ -136,7 +136,7 @@ func SniffWikiConcepts(noteID uint) error {
 
 	if validConceptsCount > 0 {
 		// 通过 SSE 发送通知给前端气泡
-		global.SSEBus.Publish("wiki_sniffed")
+		global.SSEBus.Publish(global.SSEWikiSniffed)
 	} else {
 		log.Printf("[后台嗅探器] 笔记 %d 提取出的概念已被全部过滤（已存在或为空），无新任务", noteID)
 	}

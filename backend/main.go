@@ -14,6 +14,7 @@ import (
 	"note_all_backend/database"
 	"note_all_backend/global"
 	"note_all_backend/mcp"
+	"note_all_backend/pkg/prompt"
 	"note_all_backend/router"
 	"note_all_backend/service"
 
@@ -27,6 +28,7 @@ func main() {
 
 	if *mcpMode {
 		// 0. 加载配置
+		global.InitLogger()
 		configBytes, err := os.ReadFile("config.json")
 		if err != nil {
 			log.Printf("读取 config.json 失败，尝试以默认配置运行: %v\n", err)
@@ -38,6 +40,7 @@ func main() {
 		database.InitSystem()
 		service.InitWorker()
 		service.InitSkills() // 初始化 Agent 技能仓
+		prompt.Init("")
 
 		if global.DB != nil {
 			global.DB.Logger = global.DB.Logger.LogMode(logger.Silent)
@@ -50,6 +53,7 @@ func main() {
 	}
 
 	// 0. 加载配置
+	global.InitLogger()
 	configBytes, err := os.ReadFile("config.json")
 	if err != nil {
 		log.Printf("读取 config.json 失败，尝试以默认配置运行: %v\n", err)
@@ -61,6 +65,7 @@ func main() {
 	database.InitSystem()
 	service.InitWorker()
 	service.InitSkills() // 初始化 Agent 技能仓
+	prompt.Init("")
 	service.InitActiveWeixinBots()
 
 	// 1.1 启动定时任务后台调度轮询器 (使用可取消 context，支持优雅退出)

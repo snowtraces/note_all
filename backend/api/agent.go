@@ -31,7 +31,7 @@ func (a *AgentApi) AgentAsk(c *gin.Context) {
 	}
 
 	// 调用 Agent 主流程
-	response, err := service.AgentAsk(body.SessionID, body.Query)
+	response, err := service.AgentAsk(c.Request.Context(), body.SessionID, body.Query)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Agent 执行失败: " + err.Error()})
 		return

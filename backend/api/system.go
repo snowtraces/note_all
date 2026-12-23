@@ -588,7 +588,7 @@ func (s *SystemApi) ImportZip(c *gin.Context) {
 		}
 	}
 
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":          fmt.Sprintf("导入成功，共导入 %d 个笔记", len(importedNotes)),
@@ -646,7 +646,7 @@ func (s *SystemApi) ImportMD(c *gin.Context) {
 		go service.UpdateNoteChunks(note.ID)
 	}
 
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 
 	c.JSON(http.StatusOK, gin.H{
 		"message": "导入成功",

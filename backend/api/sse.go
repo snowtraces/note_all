@@ -1,7 +1,6 @@
 package api
 
 import (
-	"fmt"
 	"time"
 
 	"note_all_backend/global"
@@ -28,7 +27,10 @@ func (a *SSEApi) StreamEvents(c *gin.Context) {
 	for {
 		select {
 		case event := <-ch:
-			c.Writer.WriteString(fmt.Sprintf("data: %s\n\n", event))
+			// 保持 "data: " 格式（带空格），与前端 useSSE 的块解析逻辑兼容
+			if _, err := c.Writer.WriteString("data: " + string(event) + "\n\n"); err != nil {
+				return
+			}
 			c.Writer.Flush()
 		case <-heartbeat.C:
 			// SSE 注释形式的心跳，不触发前端 onmessage

@@ -200,7 +200,7 @@ func StartWeixinBotPolling(credID uint) {
 					"is_active":   false,
 					"updates_buf": "", // 失效时清空游标
 				})
-				global.SSEBus.Publish("weixin_status")
+				global.SSEBus.Publish(global.SSEWeixinStatus)
 				return
 			}
 
@@ -216,7 +216,7 @@ func StartWeixinBotPolling(credID uint) {
 					processWeixinMessage(cred, msg)
 				}
 			}
-			global.SSEBus.Publish("weixin_msg")
+			global.SSEBus.Publish(global.SSEWeixinMsg)
 
 			// 轮询成功，更新下一次轮询的耗时建议 (如果有)
 			if resp.LongpollingTimeoutMs > 0 {

@@ -258,7 +258,7 @@ func savePipelineResultAsNote(taskName string, content string) uint {
 
 		log.Printf("[Pipeline] 开始为管道结果笔记 (ID:%d) 生成向量...", nID)
 		UpdateNoteChunks(nID)
-		global.SSEBus.Publish("refresh")
+		global.SSEBus.Publish(global.SSERefresh)
 	}
 
 	return note.ID

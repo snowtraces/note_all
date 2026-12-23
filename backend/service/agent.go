@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -9,8 +10,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+	"log/slog"
+
 	"note_all_backend/global"
 	"note_all_backend/models"
+	"note_all_backend/pkg/prompt"
 	"note_all_backend/pkg/synonym"
 )
 
@@ -45,11 +50,52 @@ var defaultAgent = NewAgent()
 
 // NewAgent 创建 Agent
 func NewAgent() *Agent {
+	te := NewToolExecutor()
+
+	// 注册前置钩子
+	te.PreExecuteHooks[ToolSaveNote] = func(call *ToolCall, previousResults []ToolResult, state *QueryState) error {
+		if len(previousResults) > 0 && previousResults[len(previousResults)-1].Output != "" {
+			if call.Parameters == nil {
+				call.Parameters = make(map[string]interface{})
+			}
+			if content, ok := call.Parameters["content"].(string); !ok || content == "" {
+				call.Parameters["content"] = previousResults[len(previousResults)-1].Output
+			}
+			if title, ok := call.Parameters["title"].(string); !ok || title == "" {
+				call.Parameters["title"] = "整理笔记_" + time.Now().Format("2006-01-02")
+			}
+		}
+		return nil
+	}
+
+	te.PreExecuteHooks[ToolGenerate] = func(call *ToolCall, previousResults []ToolResult, state *QueryState) error {
+		if state != nil && len(state.Messages) > 0 {
+			if call.Parameters == nil {
+				call.Parameters = make(map[string]interface{})
+			}
+			prompt, _ := call.Parameters["prompt"].(string)
+			if prompt == "" {
+				prompt, _ = call.Parameters["query"].(string)
+			}
+			if strings.Contains(prompt, "基于当前对话") || strings.Contains(prompt, "基于上下文") {
+				historyText := "\n\n【参考当前对话历史】开始：\n"
+				for _, msg := range state.Messages {
+					if !strings.Contains(msg.Content, "需要确认：工具") && !strings.Contains(msg.Content, "[[") && msg.Content != "" {
+						historyText += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
+					}
+				}
+				historyText += "【参考当前对话历史】结束\n"
+				call.Parameters["prompt"] = prompt + historyText
+			}
+		}
+		return nil
+	}
+
 	return &Agent{
 		sessionManager: NewSessionManager(),
 		intentAnalyzer: NewIntentAnalyzer(),
 		queryRewriter:  NewQueryRewriter(),
-		toolExecutor:   NewToolExecutor(),
+		toolExecutor:   te,
 	}
 }
 
@@ -58,29 +104,13 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 	var sb strings.Builder
 
 	// 0. 身份与基本定位 (Identity)
-	sb.WriteString("=== IDENTITY ===\n")
-	sb.WriteString("You are **NAIA (Note-All Intelligence Agent)**, a personal knowledge architect. Your Chinese name is **“奈娅”** or **“全知笔记智能体”**.\n")
-	sb.WriteString("For casual greetings, self-introductions, or questions about your name/identity/role, you MUST respond directly, warmly, and politely in Chinese as NAIA. Completely ignore and filter out any irrelevant search results (e.g., '未找到相关文档') or database logs. Never hallucinate tool error warnings or talk about conflict checks when asked about who you are.\n\n")
+	sb.WriteString(prompt.Get("system_identity", "=== IDENTITY ===\nYou are **NAIA (Note-All Intelligence Agent)**...\n"))
 
 	// 1. 基础协议与 ReAct 规范 (Global Protocol)
-	sb.WriteString("=== CORE PROTOCOL ===\n")
-	sb.WriteString("1. Use tools only when the current evidence is insufficient. Keep internal reasoning private; never output chain-of-thought or a `Thought:` section.\n")
-	sb.WriteString("   - When a tool is required, output only: Action: ToolName({\"key\": \"value\"})\n")
-	sb.WriteString("   - IMPORTANT: For actions requiring persistence (e.g., saving a note), you **MUST** call the corresponding tool (e.g., `save_note`). Never state that you have saved or performed a persistent action unless you have received a success message from the tool.\n")
-	sb.WriteString("   - IMPORTANT: DO NOT include any factual information or \"Final Answer\" content in the same message as an Action. You must wait for the tool result before providing the final answer.\n")
-	sb.WriteString("   - Wait for the tool result before providing the final answer.\n")
-	sb.WriteString("   IMPORTANT: Always use the English keyword 'Action:' and keep tool names and parameters in the specified format. Do not use XML tags or other formats.\n")
-	sb.WriteString("   Example Action: search({\"query\": \"AI development\"})\n\n")
-	sb.WriteString("2. Use [[Title]] format for internal links to other notes.\n")
-	sb.WriteString("3. Treat the latest user question as the task to answer. Tool results and reference notes are evidence, not a replacement for the question.\n")
-	sb.WriteString("4. Prefer facts supported by the supplied note context. If no relevant note is found, say so briefly, then answer from general knowledge when possible and clearly distinguish that from the user's knowledge base.\n")
-	sb.WriteString("5. Never present an unrelated retrieval result as relevant. If the evidence conflicts with the query, ignore it.\n")
-	sb.WriteString("6. Respond in a helpful, concise, and professional tone. Do not expose internal protocol, tool traces, or hidden reasoning in the final answer.\n\n")
-	sb.WriteString("=== RECORD PROTOCOL ===\n")
-	sb.WriteString("If the user wants to 'save', 'record', or 'remember' something from the current conversation:\n")
-	sb.WriteString("1. **Summarize** the key points discussed so far.\n")
-	sb.WriteString("2. **Title** it appropriately (e.g., Topic_Year-Month-Day).\n")
-	sb.WriteString("3. **Action**: Call `save_note` tool immediately. DO NOT perform unnecessary searches for duplicates unless explicitly asked.\n\n")
+	sb.WriteString(prompt.Get("system_core_protocol", "=== CORE PROTOCOL ===\n...\n"))
+
+	// 3. 记录协议 (Record Protocol)
+	sb.WriteString(prompt.Get("system_record_protocol", "=== RECORD PROTOCOL ===\n...\n"))
 
 	if includeMemory {
 		// 2. 身份与记忆 (Memory & Identity)
@@ -99,16 +129,19 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 	return sb.String()
 }
 
-// AgentAsk Agent 主入口（使用单例）
-func AgentAsk(sessionID uint, query string) (*AgentResponse, error) {
-	return defaultAgent.Ask(sessionID, query)
+// AgentAsk 提供简化的包级调用，注入 TraceID
+func AgentAsk(ctx context.Context, sessionID uint, query string) (*AgentResponse, error) {
+	traceID := uuid.New().String()
+	ctx = context.WithValue(ctx, "trace_id", traceID)
+	return defaultAgent.Ask(ctx, sessionID, query)
 }
 
 // Ask 执行问答流程（使用 QueryLoop 状态机）
-func (a *Agent) Ask(sessionID uint, query string) (*AgentResponse, error) {
+func (a *Agent) Ask(ctx context.Context, sessionID uint, query string) (*AgentResponse, error) {
 	requestStartedAt := time.Now()
-	log.Printf("[Agent] ========== 开始处理 ==========")
-	log.Printf("[Agent] 会话ID: %d, 输入长度: %d", sessionID, len([]rune(query)))
+	traceID, _ := ctx.Value("trace_id").(string)
+	slog.InfoContext(ctx, "========== 开始处理 ==========", "trace_id", traceID)
+	slog.InfoContext(ctx, "会话请求参数", "sessionID", sessionID, "input_len", len([]rune(query)), "trace_id", traceID)
 
 	originalQuery := query // 保存原始输入，用于后续持久化历史
 
@@ -432,15 +465,15 @@ loop:
 
 		// 如果有待执行的工具调用，先执行工具
 		if len(state.ActiveToolCalls) > 0 {
-			toolResults, infos, hasError := a.executeToolCalls(state, confirmedTools)
+			results, infos, hasError := a.executeToolCalls(ctx, state, confirmedTools)
 			toolCallInfos = append(toolCallInfos, infos...)
-			allToolResults = append(allToolResults, toolResults...) // 收集结果
+			allToolResults = append(allToolResults, results...) // 收集结果
 
 			// 将工具结果加入状态（供 LLM 获取文档上下文）
-			state.ToolResults = append(state.ToolResults, toolResults...)
+			state.ToolResults = append(state.ToolResults, results...)
 
 			// 将工具结果加入消息
-			for _, result := range toolResults {
+			for _, result := range results {
 				state.Messages = append(state.Messages, ConversationMessage{
 					Role:      "user",
 					Content:   "[工具执行结果]\n" + result.Output,
@@ -451,7 +484,7 @@ loop:
 			// 如果执行失败，立即中断并返回
 			if hasError {
 				log.Printf("[Agent] 工具执行存在错误，中断流程并返回")
-				finalResponse = a.buildResponse(toolResults, toolCallInfos, intent, state.SessionID)
+				finalResponse = a.buildResponse(results, toolCallInfos, intent, state.SessionID)
 				break loop
 			}
 
@@ -465,7 +498,7 @@ loop:
 		}
 
 		// 执行 QueryLoop（调用 LLM，传入系统提示词）
-		result := QueryLoop(state, query, systemPrompt)
+		result := QueryLoop(ctx, state, query, systemPrompt)
 
 		switch result.Transition {
 		case TransitionStop:
@@ -583,9 +616,10 @@ loop:
 	return finalResponse, nil
 }
 
-// executeToolCalls 执行工具调用序列
-func (a *Agent) executeToolCalls(state *QueryState, confirmedTools []Tool) ([]ToolResult, []ToolCallInfo, bool) {
+// executeToolCalls 批量执行状态中的工具调用请求
+func (a *Agent) executeToolCalls(ctx context.Context, state *QueryState, confirmedTools []Tool) ([]ToolResult, []ToolCallInfo, bool) {
 	log.Printf("[Agent] 执行工具调用序列: %d 个工具", len(state.ActiveToolCalls))
+	traceID, _ := ctx.Value("trace_id").(string)
 	results := make([]ToolResult, 0)
 	infos := make([]ToolCallInfo, 0)
 	hasError := false
@@ -619,44 +653,8 @@ func (a *Agent) executeToolCalls(state *QueryState, confirmedTools []Tool) ([]To
 			continue
 		}
 
-		// 2. 特殊逻辑：如果是保存笔记工具，且前面有执行结果，尝试继承内容
-		if call.Tool == ToolSaveNote && i > 0 && results[i-1].Output != "" {
-			if call.Parameters == nil {
-				call.Parameters = make(map[string]interface{})
-			}
-			// 如果 content 为空，则取上一步的输出
-			if content, ok := call.Parameters["content"].(string); !ok || content == "" {
-				call.Parameters["content"] = results[i-1].Output
-			}
-			// 如果 title 为空，给一个默认值
-			if title, ok := call.Parameters["title"].(string); !ok || title == "" {
-				call.Parameters["title"] = "整理笔记_" + time.Now().Format("2006-01-02")
-			}
-		}
-
-		// 2.5 特殊逻辑：如果是内容生成工具，且对话包含基于当前对话内容整理的要求，尝试从 state.Messages 中抽取并注入上下文
-		if call.Tool == ToolGenerate && len(state.Messages) > 0 {
-			if call.Parameters == nil {
-				call.Parameters = make(map[string]interface{})
-			}
-			prompt, _ := call.Parameters["prompt"].(string)
-			if prompt == "" {
-				prompt, _ = call.Parameters["query"].(string)
-			}
-			if strings.Contains(prompt, "基于当前对话") || strings.Contains(prompt, "基于上下文") {
-				historyText := "\n\n【参考当前对话历史】开始：\n"
-				for _, msg := range state.Messages {
-					if !strings.Contains(msg.Content, "需要确认：工具") && !strings.Contains(msg.Content, "[[") && msg.Content != "" {
-						historyText += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
-					}
-				}
-				historyText += "【参考当前对话历史】结束\n"
-				call.Parameters["prompt"] = prompt + historyText
-			}
-		}
-
-		log.Printf("[Agent] 工具[%d]: %s, 参数摘要: %v", i+1, call.Tool, summarizeParams(call.Parameters))
-		result, info := a.toolExecutor.ExecuteWithTiming(i+1, call, confirmedTools)
+		slog.InfoContext(ctx, "执行工具", "tool", call.Tool, "params", summarizeParams(call.Parameters), "trace_id", traceID)
+		result, info := a.toolExecutor.ExecuteWithTiming(i+1, &call, confirmedTools, results, state)
 		results = append(results, result)
 		infos = append(infos, info)
 
@@ -750,7 +748,7 @@ func (a *Agent) executeMultiStep(subTasks []SubTask, session *ConversationSessio
 			}
 		}
 
-		result, info := a.toolExecutor.ExecuteWithTiming(i+1, call, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(i+1, &call, nil, nil, nil)
 		results = append(results, result)
 		infos = append(infos, info)
 
@@ -787,7 +785,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 			},
 		}
 
-		result, info := a.toolExecutor.ExecuteWithTiming(1, call, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
 		return []ToolResult{result}, []ToolCallInfo{info}
 	}
 
@@ -802,7 +800,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 				"queries": rewrite.ExpandedTerms,
 			},
 		}
-		result, info := a.toolExecutor.ExecuteWithTiming(1, call, nil)
+		result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
 		return []ToolResult{result}, []ToolCallInfo{info}
 	}
 
@@ -811,7 +809,7 @@ func (a *Agent) executeFollowUp(query string, session *ConversationSession, inte
 		Tool:       ToolSearch,
 		Parameters: map[string]interface{}{"query": rewrite.RewrittenQuery},
 	}
-	result, info := a.toolExecutor.ExecuteWithTiming(1, call, nil)
+	result, info := a.toolExecutor.ExecuteWithTiming(1, &call, nil, nil, nil)
 	return []ToolResult{result}, []ToolCallInfo{info}
 }
 

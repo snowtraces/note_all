@@ -258,7 +258,7 @@ func performFullAnalysis(nID uint, templateID uint) {
 	SniffWikiConceptsBackground(nID)
 
 	// SSE 通知前端数据变化
-	global.SSEBus.Publish("refresh")
+	global.SSEBus.Publish(global.SSERefresh)
 
 	log.Printf("[AI全链路作业完成] 记录ID %d: 提取摘要 [%s]...", nID, summary)
 }
@@ -450,7 +450,7 @@ func CreateNoteFromText(text string, providedName string) (*models.NoteItem, err
 
 			go UpdateNoteChunks(nID)
 
-			global.SSEBus.Publish("refresh")
+			global.SSEBus.Publish(global.SSERefresh)
 			return
 		}
 
@@ -494,7 +494,7 @@ func CreateNoteFromText(text string, providedName string) (*models.NoteItem, err
 		// 更新分片向量索引
 		go UpdateNoteChunks(nID)
 
-		global.SSEBus.Publish("refresh")
+		global.SSEBus.Publish(global.SSERefresh)
 
 		log.Printf("%s 记录ID %d: 提取精简摘要 [%s]...", prefix, nID, summary)
 	}
@@ -566,7 +566,7 @@ func UpdateNoteText(id string, text string, reanalyze bool) error {
 			syncTags(noteItem.ID, tags)
 			syncLinks(noteItem.ID, rawText)
 			go UpdateNoteChunks(noteItem.ID)
-			global.SSEBus.Publish("refresh")
+			global.SSEBus.Publish(global.SSERefresh)
 		}
 
 		log.Printf("[重新提炼作业完成] 记录ID %s: 提取新精简摘要 [%s]...", itemID, summary)

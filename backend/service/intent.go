@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"note_all_backend/pkg"
+	"note_all_backend/pkg/prompt"
 	"note_all_backend/pkg/synonym"
 )
 
@@ -311,7 +312,7 @@ func (ia *IntentAnalyzer) detectWithJieba(query string) (IntentType, float32) {
 // analyzeWithLLM 使用 LLM 进行意图识别
 func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMessage) IntentResult {
 	// 构建 prompt，要求返回 JSON 格式，并携带历史对话上下文
-	prompt := `你是一个意图识别与任务拆解引擎。请分析用户的输入意图。
+	promptTemplate := prompt.Get("intent_analyzer", `你是一个意图识别与任务拆解引擎。请分析用户的输入意图。
 可选意图类型：
 - free_chat: 纯粹的闲聊、打招呼、说谢谢、询问你是谁/你的名字/你的中文名、日常问候与随意聊天（无特定检索、总结或保存需要，用户只想轻松对话）
 - search: 检索文档、查找具体知识库信息
@@ -329,7 +330,7 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
   "sub_tasks": [{"query": "子任务查询词", "intent": "子意图"}],
   "reason": "简短理由"
 }
-%s用户当前输入：%s`
+%s用户当前输入：%s`)
 
 	// 格式化最近的上下文历史，帮助大模型做出精准的多轮意图判断
 	var historyContext string
@@ -349,7 +350,7 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 		historyContext += "\n"
 	}
 
-	fullQuery := fmt.Sprintf(prompt, historyContext, query)
+	fullQuery := fmt.Sprintf(promptTemplate, historyContext, query)
 
 	// 调用 LLM
 	response, err := pkg.AskAIWithConfig([]map[string]string{

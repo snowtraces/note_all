@@ -128,10 +128,10 @@ func (s *LegacyToolSkill) Usage() string {
 }
 
 func (s *LegacyToolSkill) Execute(params map[string]interface{}) (ToolResult, error) {
-	result := s.executor.Execute(ToolCall{
+	result := s.executor.Execute(&ToolCall{
 		Tool:       s.toolName,
 		Parameters: params,
-	}, nil)
+	}, nil, nil, nil)
 	return result, nil
 }
 

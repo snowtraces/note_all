@@ -82,7 +82,7 @@ func GenerateDailyReview() {
 	}
 
 	// SSE 通知前端
-	global.SSEBus.Publish("review_ready")
+	global.SSEBus.Publish(global.SSEReviewReady)
 
 	log.Printf("[Review] 每日回顾已生成 (ID:%d)", review.ID)
 }

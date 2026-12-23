@@ -164,7 +164,7 @@ func CompileWikiConcept(taskID uint) error {
 	tx.Commit()
 
 	// 通知前端刷新
-	global.SSEBus.Publish("wiki_compiled")
+	global.SSEBus.Publish(global.SSEWikiCompiled)
 
 	return nil
 }
@@ -295,7 +295,7 @@ func UpdateWikiConcept(wikiID uint, noteIDs []uint) error {
 	log.Printf("[Compiler] 增量融合成功！词条: %s 更新完毕。", wiki.Name)
 
 	// 通知前端刷新
-	global.SSEBus.Publish("wiki_compiled")
+	global.SSEBus.Publish(global.SSEWikiCompiled)
 
 	return nil
 }
@@ -368,5 +368,5 @@ func MergeWikiContentBackground(targetID uint, sourceName, sourceContent string)
 	}
 
 	log.Printf("[词条合并] 大圆满！[%s] 已成功吸纳 [%s] 的营养并完成了重新排版。", targetWiki.Name, sourceName)
-	global.SSEBus.Publish("wiki_compiled")
+	global.SSEBus.Publish(global.SSEWikiCompiled)
 }

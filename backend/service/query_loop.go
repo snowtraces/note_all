@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -8,6 +9,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"log/slog"
 
 	"note_all_backend/global"
 	"note_all_backend/pkg"
@@ -76,9 +79,9 @@ type QueryLoopResult struct {
 }
 
 // QueryLoop 主循环入口
-func QueryLoop(state *QueryState, query string, systemPrompt string) QueryLoopResult {
-	log.Printf("[QueryLoop] ───── 轮次 %d ─────", state.TurnCount+1)
-	log.Printf("[QueryLoop] 新输入长度: %d", utf8.RuneCountInString(query))
+func QueryLoop(ctx context.Context, state *QueryState, query string, systemPrompt string) QueryLoopResult {
+	traceID, _ := ctx.Value("trace_id").(string)
+	slog.InfoContext(ctx, "QueryLoop 开始", "turn", state.TurnCount+1, "input_len", utf8.RuneCountInString(query), "trace_id", traceID)
 
 	// 1. 输入治理：检查 token 预算，决定是否需要 proactive compact
 	if shouldProactiveCompact(state) {

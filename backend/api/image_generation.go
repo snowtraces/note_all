@@ -224,7 +224,7 @@ func (api *ImageGenerationApi) Generate(c *gin.Context) {
 					global.DB.Create(&result)
 					// 每完成一张，通知前端刷新
 					fmt.Printf("[ImageGen] SSE Publish: image_gen_refresh for task %d\n", task.ID)
-					global.SSEBus.Publish("image_gen_refresh")
+					global.SSEBus.Publish(global.SSEImageGenRefresh)
 				} else {
 					fmt.Printf("[ImageGen] Item Failed for Task %d: %v\n", task.ID, err)
 				}
@@ -233,7 +233,7 @@ func (api *ImageGenerationApi) Generate(c *gin.Context) {
 		wg.Wait()
 		fmt.Printf("[ImageGen] Async Task %d finished.\n", task.ID)
 		// 全部完成后再次通知
-		global.SSEBus.Publish("image_gen_refresh")
+		global.SSEBus.Publish(global.SSEImageGenRefresh)
 	}(record)
 
 	// 3. 立即返回

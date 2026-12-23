@@ -10,6 +10,7 @@ import (
 	"note_all_backend/global"
 	"note_all_backend/models"
 	"note_all_backend/pkg"
+	"note_all_backend/pkg/prompt"
 )
 
 // Tool 工具类型
@@ -49,17 +50,31 @@ type ToolCallInfo struct {
 	Timestamp string                 `json:"timestamp"`
 }
 
+// PreExecuteHook 工具执行前置钩子
+type PreExecuteHook func(call *ToolCall, previousResults []ToolResult, state *QueryState) error
+
 // ToolExecutor 工具执行器
-type ToolExecutor struct{}
+type ToolExecutor struct{
+	PreExecuteHooks map[Tool]PreExecuteHook
+}
 
 // NewToolExecutor 创建工具执行器
 func NewToolExecutor() *ToolExecutor {
-	return &ToolExecutor{}
+	return &ToolExecutor{
+		PreExecuteHooks: make(map[Tool]PreExecuteHook),
+	}
 }
 
-// Execute 执行工具调用（带权限检查）
-func (te *ToolExecutor) Execute(call ToolCall, confirmedTools []Tool) ToolResult {
+// Execute 执行工具调用（带权限检查和前置钩子）
+func (te *ToolExecutor) Execute(call *ToolCall, confirmedTools []Tool, previousResults []ToolResult, state *QueryState) ToolResult {
 	log.Printf("[ToolExecutor] 执行工具: %s, 参数字段: %s", call.Tool, summarizeParams(call.Parameters))
+
+	// 执行前置钩子
+	if hook, ok := te.PreExecuteHooks[call.Tool]; ok {
+		if err := hook(call, previousResults, state); err != nil {
+			return ToolResult{Output: fmt.Sprintf("执行前置处理失败: %v", err)}
+		}
+	}
 
 	// 权限检查
 	var permResult PermissionResult
@@ -95,17 +110,17 @@ func (te *ToolExecutor) Execute(call ToolCall, confirmedTools []Tool) ToolResult
 	// 执行工具
 	switch call.Tool {
 	case ToolSearch:
-		return te.executeSearch(call)
+		return te.executeSearch(*call)
 	case ToolSummarize:
-		return te.executeSummarize(call)
+		return te.executeSummarize(*call)
 	case ToolCompare:
-		return te.executeCompare(call)
+		return te.executeCompare(*call)
 	case ToolGenerate:
-		return te.executeGenerate(call)
+		return te.executeGenerate(*call)
 	case ToolAnalyze:
-		return te.executeAnalyze(call)
+		return te.executeAnalyze(*call)
 	case ToolSaveNote:
-		return te.executeSaveNote(call)
+		return te.executeSaveNote(*call)
 	default:
 		return ToolResult{
 			Output: fmt.Sprintf("未知工具: %s", call.Tool),
@@ -208,9 +223,7 @@ func (te *ToolExecutor) executeSummarize(call ToolCall) ToolResult {
 	context := BuildRAGContextFromNotes(notes)
 
 	// 调用 LLM 总结
-	systemPrompt := "你是一个知识总结助手。请根据给定的文档内容，提炼出核心要点和关键结论。\n" +
-		"要求：\n1. 结构清晰，使用 Markdown 格式\n2. 提炼关键信息，避免冗长\n3. 如有多个文档，合并相关内容\n\n" +
-		"【文档内容】开始：\n" + context + "\n【文档内容】结束"
+	systemPrompt := prompt.Format("tool_summarize", "你是一个知识总结助手。请根据给定的文档内容，提炼出核心要点和关键结论。\n要求：\n1. 结构清晰，使用 Markdown 格式\n2. 提炼关键信息，避免冗长\n3. 如有多个文档，合并相关内容\n\n【文档内容】开始：\n%s\n【文档内容】结束", context)
 
 	request, _ := call.Parameters["query"].(string)
 	if request == "" {
@@ -257,9 +270,7 @@ func (te *ToolExecutor) executeCompare(call ToolCall) ToolResult {
 	// 构建对比上下文
 	context := BuildRAGContextFromNotes(notes)
 
-	systemPrompt := "你是一个对比分析助手。请对给定的多个文档进行对比分析。\n" +
-		"要求：\n1. 找出相同点和不同点\n2. 使用表格或列表展示对比结果\n3. 突出关键差异\n\n" +
-		"【文档内容】开始：\n" + context + "\n【文档内容】结束"
+	systemPrompt := prompt.Format("tool_compare", "你是一个对比分析助手。请对给定的多个文档进行对比分析。\n要求：\n1. 找出相同点和不同点\n2. 使用表格或列表展示对比结果\n3. 突出关键差异\n\n【文档内容】开始：\n%s\n【文档内容】结束", context)
 
 	request, _ := call.Parameters["query"].(string)
 	if request == "" {
@@ -292,12 +303,12 @@ func (te *ToolExecutor) executeCompare(call ToolCall) ToolResult {
 // executeGenerate 执行生成内容
 func (te *ToolExecutor) executeGenerate(call ToolCall) ToolResult {
 	docIDs := te.extractDocIDs(call.Parameters)
-	prompt, _ := call.Parameters["prompt"].(string)
-	if prompt == "" {
-		prompt, _ = call.Parameters["query"].(string)
+	promptStr, _ := call.Parameters["prompt"].(string)
+	if promptStr == "" {
+		promptStr, _ = call.Parameters["query"].(string)
 	}
-	if prompt == "" {
-		prompt = "请根据文档内容生成一份综合报告"
+	if promptStr == "" {
+		promptStr = "请根据文档内容生成一份综合报告"
 	}
 
 	var notes []models.NoteItem
@@ -310,13 +321,13 @@ func (te *ToolExecutor) executeGenerate(call ToolCall) ToolResult {
 		context = BuildRAGContextFromNotes(notes)
 	}
 
-	systemPrompt := "你是一个内容生成助手。请根据用户需求生成相关内容。\n"
+	systemPrompt := prompt.Get("tool_generate", "你是一个内容生成助手。请根据用户需求生成相关内容。\n")
 	if context != "" {
-		systemPrompt += "【参考内容】开始：\n" + context + "\n【参考内容】结束\n"
+		systemPrompt = prompt.Format("tool_generate_with_context", "你是一个内容生成助手。请根据用户需求生成相关内容。\n【参考内容】开始：\n%s\n【参考内容】结束\n", context)
 	}
 
 	generated, err := pkg.AskAIWithConfig([]map[string]string{
-		{"role": "user", "content": prompt},
+		{"role": "user", "content": promptStr},
 	}, systemPrompt, 8192)
 
 	if err != nil {
@@ -331,7 +342,7 @@ func (te *ToolExecutor) executeGenerate(call ToolCall) ToolResult {
 	return ToolResult{
 		Output:    generated,
 		Documents: results,
-		Metadata:  map[string]interface{}{"prompt": prompt},
+		Metadata:  map[string]interface{}{"prompt": promptStr},
 	}
 }
 
@@ -460,12 +471,12 @@ func BuildRAGContextFromNotes(notes []models.NoteItem) string {
 }
 
 // ExecuteWithTiming 执行工具调用并记录耗时
-func (te *ToolExecutor) ExecuteWithTiming(step int, call ToolCall, confirmedTools []Tool) (ToolResult, ToolCallInfo) {
+func (te *ToolExecutor) ExecuteWithTiming(step int, call *ToolCall, confirmedTools []Tool, previousResults []ToolResult, state *QueryState) (ToolResult, ToolCallInfo) {
 	start := time.Now()
-	result := te.Execute(call, confirmedTools)
+	result := te.Execute(call, confirmedTools, previousResults, state)
 	duration := time.Since(start).Milliseconds()
 
-	info := te.BuildToolCallInfo(step, call, result, duration)
+	info := te.BuildToolCallInfo(step, *call, result, duration)
 	return result, info
 }
 

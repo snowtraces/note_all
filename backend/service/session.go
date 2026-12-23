@@ -11,6 +11,7 @@ import (
 	"note_all_backend/global"
 	"note_all_backend/models"
 	"note_all_backend/pkg"
+	"note_all_backend/pkg/prompt"
 
 	"gorm.io/gorm"
 )
@@ -368,32 +369,28 @@ func (sm *SessionManager) extractWorkSemantic(messages []models.ChatMessage) Wor
 // generateSummaryWithWorkSemantic 生成包含工作语义的摘要
 func (sm *SessionManager) generateSummaryWithWorkSemantic(messages []models.ChatMessage, semantic WorkSemantic) string {
 	// 构建 Prompt
-	prompt := "请将以下对话历史压缩为一段简短摘要。要求：\n"
-	prompt += "1. 保留关键讨论话题\n"
-	prompt += "2. 保留涉及的文档 ID\n"
-	prompt += "3. 提炼关键结论或发现\n"
-	prompt += "4. 不超过 500 字\n\n"
+	promptStr := "请将以下对话历史压缩为一段简短摘要。要求：\n1. 保留关键讨论话题\n2. 保留涉及的文档 ID\n3. 提炼关键结论或发现\n4. 不超过 500 字\n\n"
 
 	for _, msg := range messages {
-		prompt += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
+		promptStr += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
 		if len(msg.Intent) > 0 {
-			prompt += fmt.Sprintf("  意图: %s\n", msg.Intent)
+			promptStr += fmt.Sprintf("  意图: %s\n", msg.Intent)
 		}
 	}
 
 	// 添加工作语义说明
 	if len(semantic.ActiveDocs) > 0 {
-		prompt += fmt.Sprintf("\n当前活跃文档: %v\n", semantic.ActiveDocs)
+		promptStr += fmt.Sprintf("\n当前活跃文档: %v\n", semantic.ActiveDocs)
 	}
 	if semantic.ActiveTopic != "" {
-		prompt += fmt.Sprintf("当前话题: %s\n", semantic.ActiveTopic)
+		promptStr += fmt.Sprintf("当前话题: %s\n", semantic.ActiveTopic)
 	}
 
-	prompt += "\n输出格式：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：..."
+	fullQuery := prompt.Format("session_summary_work_semantic", "%s\n输出格式：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：...", promptStr)
 
 	// 调用 LLM
 	summary, err := pkg.AskAIWithConfig([]map[string]string{
-		{"role": "user", "content": prompt},
+		{"role": "user", "content": fullQuery},
 	}, "你是一个对话摘要助手，擅长精炼总结对话要点。", 1024)
 
 	if err != nil {
@@ -433,19 +430,19 @@ func (sm *SessionManager) compressIfNeeded(msgCount int) {
 // generateSummary 生成对话摘要
 func (sm *SessionManager) generateSummary(messages []models.ChatMessage) string {
 	// 构建 Prompt
-	prompt := "请将以下对话历史压缩为一段简短摘要（保留关键讨论话题和涉及的文档ID）：\n\n"
+	promptStr := ""
 	for _, msg := range messages {
-		prompt += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
+		promptStr += fmt.Sprintf("[%s]: %s\n", msg.Role, msg.Content)
 		if len(msg.Intent) > 0 {
-			prompt += fmt.Sprintf("  意图: %s\n", msg.Intent)
+			promptStr += fmt.Sprintf("  意图: %s\n", msg.Intent)
 		}
 	}
 
-	prompt += "\n输出格式（不超过500字）：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：..."
+	fullQuery := prompt.Format("session_summary_normal", "请将以下对话历史压缩为一段简短摘要（保留关键讨论话题和涉及的文档ID）：\n\n%s\n输出格式（不超过500字）：讨论了X、Y话题，主要涉及文档[ID列表]，关键结论：...", promptStr)
 
 	// 调用 LLM
 	summary, err := pkg.AskAIWithConfig([]map[string]string{
-		{"role": "user", "content": prompt},
+		{"role": "user", "content": fullQuery},
 	}, "你是一个对话摘要助手，擅长精炼总结对话要点。", 1024)
 
 	if err != nil {
