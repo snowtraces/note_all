@@ -1,7 +1,7 @@
 import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import 'katex/dist/katex.min.css';
 import './index.css';
-import { BookOpen } from 'lucide-react';
+import { BookOpen, X } from 'lucide-react';
 import { getTrash, searchNotes, deleteNote, restoreNote, uploadNote, createTextNote, updateNoteText, updateNoteStatus, askAIStream, getChatMessages, batchArchiveNotes, getNote, synthesizeNotes, saveSynthesizedNote, appendSynthesizedNotes, saveAppendedNote } from './api/noteApi';
 import { promptPresets } from './constants/promptPresets';
 import { useSSE } from './hooks/useSSE';
@@ -1024,33 +1024,26 @@ function AppContent() {
           {viewMode !== 'graph' && viewMode !== 'image_gen' && (
             chatHistory.length > 0 && viewMode === 'chats' ? (
               <div className="relative w-full h-full flex flex-col overflow-hidden bg-sidebar">
-                {/* 顶栏 */}
-                <div className="flex items-center justify-between px-4 md:px-10 py-4 md:py-5 border-b bg-bgSubtle border-borderSubtle backdrop-blur shrink-0 z-20">
-                  <div className="flex items-center gap-2 md:gap-3">
-                    <button onClick={() => { setChatHistory([]); setCurrentSessionId(0); }} className="md:hidden mr-2 text-textTertiary hover:text-white">
-                       <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><path d="m15 18-6-6 6-6"/></svg>
-                    </button>
-                    <div className="w-8 h-8 rounded-full bg-primeAccent/20 flex items-center justify-center border border-primeAccent/30">
-                      <span className="text-sm">🤖</span>
-                    </div>
-                    <h2 className={`text-base md:text-lg tracking-widest text-primeAccent/90 uppercase`}>Insight Engine</h2>
-                  </div>
-                  <button
-                    onClick={() => {
-                      setChatHistory([]);
-                      setCurrentSessionId(0);
-                    }}
-                    className="hidden md:block text-[11px] font-mono transition-colors text-textTertiary hover:text-textPrimary"
-                  >
-                    CLOSE SESSION [ESC]
-                  </button>
-                </div>
+                {/* 关闭会话：右上角弱化悬浮，不再占用顶部整栏 */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setChatHistory([]);
+                    setCurrentSessionId(0);
+                  }}
+                  title="关闭当前会话"
+                  aria-label="关闭当前会话"
+                  className="absolute top-3 right-3 md:top-4 md:right-4 z-40 inline-flex items-center gap-1.5 rounded-lg border border-borderSubtle/60 bg-card/55 px-3 py-1.5 font-mono text-[11px] font-medium uppercase tracking-wider text-textTertiary backdrop-blur-md shadow-sm transition-all duration-200 hover:border-borderSubtle hover:bg-bgHover hover:text-textSecondary active:scale-[0.98]"
+                >
+                  <X size={12} strokeWidth={2} />
+                  <span>Close Session</span>
+                </button>
 
                 {/* 对话流 */}
                 <div
                   ref={chatScrollRef}
                   onScroll={handleChatScroll}
-                  className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-4 pb-20 md:px-10 md:pt-7 md:pb-24"
+                  className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-14 pb-20 md:px-10 md:pt-16 md:pb-24"
                 >
                   <div className="max-w-6xl mx-auto flex flex-col gap-6 md:gap-8">
                     {chatHistory.map((chat, idx) => {
