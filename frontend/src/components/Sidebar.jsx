@@ -261,35 +261,17 @@ export default function Sidebar({
     handleSearch(newQuery);
   }, [setQuery, handleSearch]);
 
-  const renderTags = (tagsStr, itemId, isSelected) => {
-    if (!tagsStr) return <span className="text-textMuted text-[10px] italic">无标签</span>;
-    const tags = tagsStr.split(',');
-    return (
-      <>
-        {tags.slice(0, 3).map((tag, idx) => (
-          <span key={idx} className={`shrink-0 max-w-[120px] truncate px-1.5 py-0.5 rounded text-[10px] font-medium whitespace-nowrap ${isSelected ? 'bg-primeAccent/20 text-primeAccent' : 'bg-bgHover text-textSecondary'
-            }`}>
-            #{tag.trim()}
-          </span>
-        ))}
-        {tags.length > 3 && (
-          <span className="text-textTertiary text-[10px] pt-0.5 shrink-0">...</span>
-        )}
-      </>
-    );
-  };
-
   return (
     <div
       ref={sidebarRef}
-      className="w-full md:w-[320px] xl:w-[360px] h-full flex-shrink-0 flex flex-col bg-transparent border-r border-borderSubtle relative z-50 transition-all"
+      className="relative z-50 flex h-full w-full flex-col border-r border-borderSubtle bg-transparent transition-all"
       onMouseLeave={() => setHoveredNote(null)}
     >
       {/* Header 区 */}
-      <div className="pt-4 px-4 md:px-5 pb-3 border-b border-borderSubtle relative shrink-0">
+      <div className="relative shrink-0 border-b border-borderSubtle px-4 pb-3 pt-3">
 
 
-        <div className="flex justify-between items-center mb-3 h-auto md:h-8">
+        <div className="mb-2 flex h-auto items-center justify-between md:h-8">
           <h1 className={`text-lg md:text-xl font-extrabold tracking-tight transition-colors leading-none ${showTrash ? 'text-red-500/80' : 'text-textPrimary'}`}>
             {showTrash ? 'Trash ' : (viewMode === 'chats' ? 'Chat ' : viewMode === 'graph' ? 'Graph ' : viewMode === 'lab' ? 'Lab ' : viewMode === 'image_gen' ? 'Image ' : viewMode === 'wiki' ? 'Wiki ' : 'Note ')}
             <span className={showTrash ? 'text-red-400' : 'text-primeAccent'}>
@@ -370,13 +352,13 @@ export default function Sidebar({
         )}
       </div>
 
-      <div className="flex-1 overflow-y-auto custom-scrollbar px-4 md:px-5 pt-6 pb-4 flex flex-col gap-4 relative">
+      <div className="relative flex flex-1 flex-col overflow-y-auto px-2 pb-2 pt-2 custom-scrollbar">
         {viewMode === 'notes' ? (
           <>
             {loading && displayedResults.length === 0 && (
-              <div className="w-full flex flex-col gap-3 animate-pulse pt-2">
-                {[1, 2, 3].map((i) => (
-                  <div key={i} className="p-4 rounded-xl bg-accent-subtle/30 ring-1 ring-transparent flex flex-col gap-3">
+              <div className="flex w-full animate-pulse flex-col divide-y divide-borderSubtle/60">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="flex flex-col gap-2 px-2 py-3">
                     <div className="flex justify-between items-center">
                       <div className="flex gap-1.5"><div className="w-10 h-4 bg-primeAccent/10 rounded"></div><div className="w-8 h-4 bg-bgHover rounded"></div></div>
                       <div className="w-12 h-3 bg-bgHover rounded"></div>
@@ -389,7 +371,7 @@ export default function Sidebar({
               </div>
             )}
             {!loading && displayedResults.length === 0 && (
-              <div className="w-full text-center py-24 px-6 flex flex-col items-center">
+              <div className="flex w-full flex-col items-center px-4 py-16 text-center">
                 <div className="w-12 h-12 rounded-2xl bg-primeAccent/5 flex items-center justify-center mb-4">
                   <Search size={20} className="text-primeAccent/40" />
                 </div>
@@ -399,86 +381,46 @@ export default function Sidebar({
                 </p>
               </div>
             )}
-            {displayedResults.map((item) => {
-              const isSelected = selectedItem?.id === item.id;
+            {displayedResults.length > 0 && (
+              <div className="flex flex-col divide-y divide-borderSubtle/60">
+                {displayedResults.map((item) => {
+                  const isSelected = selectedItem?.id === item.id;
+                  const cardTitle = item.ai_title || item.original_name || "未命名记录";
+                  const watermark = getDateWatermark(item.created_at || item.CreatedAt);
 
-              // 提取最契合的卡片标题与摘要回显
-              const cardTitle = item.ai_title || item.original_name || "未命名记录";
-              const cardSummary = item.ai_summary || item.ocr_text || (item.status === 'pending' ? "正在进行智能分析与内容提炼..." : "暂无摘要记录，点击查看详情");
-
-              return (
-                <div
-                  key={item.id}
-                  onClick={() => setSelectedItem(item)}
-                  className={`p-4 rounded-xl transition-all duration-300 flex flex-col shrink-0 min-w-0 cursor-pointer relative overflow-hidden active:scale-[0.98] ${isSelected
-                    ? 'bg-primeAccent/10 shadow-[0_4px_20px_rgba(255,215,0,0.06)] ring-1 ring-primeAccent/30'
-                    : 'bg-transparent hover:bg-accent-subtle/50 text-textSecondary ring-1 ring-borderSubtle/50 hover:ring-borderSubtle hover:shadow-sm'
-                    } group`}
-                >
-                  {/* LAB 巨型半透明大字 SVG 水印 (固定直接显示，Hover 仅稍稍加深颜色) */}
-                  {item.is_wiki && (
-                    <div className={`absolute -right-2 bottom-1 pointer-events-none select-none z-0 transform transition-all duration-300 ease-out origin-bottom-right leading-none ${isSelected
-                      ? 'text-primeAccent/[0.22] dark:text-primeAccent/[0.14] group-hover:text-primeAccent/[0.28] dark:group-hover:text-primeAccent/[0.18]'
-                      : 'text-primeAccent/[0.14] dark:text-primeAccent/[0.08] group-hover:text-primeAccent/[0.20] dark:group-hover:text-primeAccent/[0.12]'
-                      }`}>
-                      <svg viewBox="0 0 110 45" className="w-28 h-12" fill="none" xmlns="http://www.w3.org/2000/svg">
-                        <text x="20" y="38"
-                          fill="currentColor"
-                          fontSize="30"
-                          fontWeight="800"
-                          fontStyle="italic"
-                          fontFamily="'Inter', 'Segoe UI', system-ui, sans-serif"
-                          letterSpacing="-1.8"
-                          className="select-none">
-                          LAB
-                        </text>
-                      </svg>
-                    </div>
-                  )}
-
-                  {/* 标题 + 日期 */}
-                  <div className="flex justify-between items-start gap-3 relative z-10">
-                    <h3 className={`text-[14px] font-bold line-clamp-1 transition-colors ${isSelected ? 'text-primeAccent' : 'text-textPrimary group-hover:text-primeAccent/80'}`}>
-                      {cardTitle}
-                    </h3>
-                    <span className="text-textMuted text-[11px] shrink-0 pt-0.5">
-                      {item.created_at || item.CreatedAt
-                        ? new Date(item.created_at || item.CreatedAt).toLocaleDateString('zh-CN', { month: 'short', day: 'numeric' })
-                        : '刚刚'}
-                    </span>
-                  </div>
-
-                  {/* 摘要 */}
-                  <div className="text-textSecondary text-[12px] leading-relaxed line-clamp-2 relative z-10 mt-1.5">
-                    {cardSummary}
-                  </div>
-
-                  {/* 标签 + 操作 */}
-                  <div className="flex justify-between items-center mt-2 relative z-10">
-                    <div className="flex flex-nowrap gap-1.5 overflow-hidden flex-1 mr-2 items-center">
-                      {renderTags(item.ai_tags, item.id, isSelected)}
-                    </div>
-                    <button
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleLabItem(item.id);
-                      }}
-                      title={labBasket?.includes(item.id) ? "从实验室移除" : "加入实验室素材"}
-                      className={`p-1 rounded-lg transition-colors ${labBasket?.includes(item.id)
-                        ? 'bg-primeAccent text-white-fixed'
-                        : 'text-textTertiary hover:text-primeAccent hover:bg-primeAccent/10 opacity-0 group-hover:opacity-100'
-                        }`}
-                    >
-                      <Beaker size={12} />
-                    </button>
-                  </div>
-
-
-                </div>
-              );
-            })}
+                  return (
+                    <SimpleListRow
+                      key={item.id}
+                      title={cardTitle}
+                      watermark={watermark}
+                      selected={isSelected}
+                      onActivate={() => setSelectedItem(item)}
+                      trailing={(
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            toggleLabItem(item.id);
+                          }}
+                          onKeyDown={(e) => e.stopPropagation()}
+                          title={labBasket?.includes(item.id) ? "从实验室移除" : "加入实验室素材"}
+                          aria-label={labBasket?.includes(item.id) ? `将 ${cardTitle} 从实验室素材中移除` : `将 ${cardTitle} 加入实验室素材`}
+                          aria-pressed={labBasket?.includes(item.id)}
+                          className={`shrink-0 rounded-md p-1.5 opacity-0 transition-all duration-200 group-hover:opacity-100 group-focus-within:opacity-100 focus-visible:opacity-100 active:scale-[0.98] [@media(hover:none)]:opacity-100 ${labBasket?.includes(item.id)
+                            ? 'bg-primeAccent text-white-fixed'
+                            : 'text-textTertiary hover:bg-primeAccent/10 hover:text-primeAccent'
+                            }`}
+                        >
+                          <Beaker size={12} />
+                        </button>
+                      )}
+                    />
+                  );
+                })}
+              </div>
+            )}
             {hasMore && (
-              <div ref={loadMoreRef} className="py-6 flex justify-center items-center shrink-0">
+              <div ref={loadMoreRef} className="flex shrink-0 items-center justify-center py-4">
                 {loading ? (
                   <div className="flex items-center gap-2 text-[12px] text-textMuted">
                     <RefreshCcw size={12} className="animate-spin text-primeAccent" /> 加载中...
@@ -490,20 +432,13 @@ export default function Sidebar({
                 )}
               </div>
             )}
-            {!hasMore && displayedResults.length > 0 && (
-              <div className="py-4 flex justify-center shrink-0">
-                <div className="w-12 h-px bg-borderSubtle" />
-              </div>
-            )}
-            {/* 列表底部雅致留白，保障最末卡片与底部上传面板有高雅的视觉呼吸感 */}
-            <div className="h-6 shrink-0" />
           </>
         ) : viewMode === 'chats' ? (
           <>
             {sessionLoading && chatSessions.length === 0 && (
-              <div className="w-full flex flex-col gap-3 animate-pulse pt-2">
-                {[1, 2, 3].map((i) => (
-                  <div key={i} className="p-4 rounded-xl bg-accent-subtle/30 ring-1 ring-transparent flex flex-col gap-2">
+              <div className="flex w-full animate-pulse flex-col divide-y divide-borderSubtle/60">
+                {[1, 2, 3, 4].map((i) => (
+                  <div key={i} className="flex flex-col gap-2 px-2 py-3">
                     <div className="flex gap-2 items-center"><div className="w-3 h-3 bg-bgHover rounded-full"></div><div className="w-16 h-3 bg-bgHover rounded"></div></div>
                     <div className="w-2/3 h-4 bg-bgHover rounded mt-1"></div>
                   </div>
@@ -511,7 +446,7 @@ export default function Sidebar({
               </div>
             )}
             {!sessionLoading && chatSessions.length === 0 && (
-              <div className="w-full text-center py-24 px-6 flex flex-col items-center">
+              <div className="flex w-full flex-col items-center px-4 py-16 text-center">
                 <div className="w-12 h-12 rounded-2xl bg-primeAccent/5 flex items-center justify-center mb-4">
                   <MessageSquare size={20} className="text-primeAccent/40" />
                 </div>
@@ -521,70 +456,65 @@ export default function Sidebar({
                 </p>
               </div>
             )}
-            {chatSessions.map((session) => (
-              <div
-                key={session.id}
-                onClick={(e) => {
-                  // 如果点击的是删除按钮或其图标，不触发加载对话
-                  if (e.target.closest('button')) return;
-                  loadChatSession(session.id);
-                }}
-                className="group p-4 bg-transparent ring-1 ring-borderSubtle/50 rounded-xl hover:bg-primeAccent/10 hover:ring-primeAccent/30 hover:shadow-sm active:scale-[0.98] transition-all duration-300 flex flex-col shrink-0 min-w-0 cursor-pointer relative overflow-hidden"
-              >
-                <div className="flex items-center gap-2 mb-2">
-                  <MessageSquare size={12} className="text-primeAccent/50" />
-                  <span className="text-[10px] text-textMuted font-mono">
-                    {new Date(session.created_at).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
-                  </span>
-                </div>
-                <h3 className="text-[13px] text-textTertiary group-hover:text-textPrimary line-clamp-2 leading-relaxed">
-                  {session.title || '无标题对话'}
-                </h3>
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    handleDeleteSession(session.id);
-                  }}
-                  className={`absolute bottom-4 right-4 p-2 transition-all z-20 rounded-lg flex items-center gap-1 ${confirmingId === session.id
-                    ? 'bg-red-500 text-white shadow-lg shadow-red-500/20'
-                    : 'text-transparent group-hover:text-red-500/50 hover:text-red-500 hover:bg-red-500/10'
-                    }`}
-                  title={confirmingId === session.id ? "再次点击确认删除" : "删除对话"}
-                >
-                  {confirmingId === session.id && <span className="text-[10px] font-bold px-1 animate-pulse uppercase">Sure?</span>}
-                  <Trash2 size={14} />
-                </button>
+            {chatSessions.length > 0 && (
+              <div className="flex flex-col divide-y divide-borderSubtle/60">
+                {chatSessions.map((session) => (
+                  <SimpleListRow
+                    key={session.id}
+                    title={session.title || '无标题对话'}
+                    meta={new Date(session.created_at).toLocaleDateString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })}
+                    onActivate={() => loadChatSession(session.id)}
+                    trailing={(
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          handleDeleteSession(session.id);
+                        }}
+                        onKeyDown={(e) => e.stopPropagation()}
+                        className={`flex shrink-0 items-center gap-1 rounded-md p-1.5 transition-all duration-200 active:scale-[0.98] ${confirmingId === session.id
+                          ? 'bg-red-500 text-white shadow-lg shadow-red-500/20'
+                          : 'text-textMuted hover:bg-red-400/10 hover:text-red-400'
+                          }`}
+                        title={confirmingId === session.id ? "再次点击确认删除" : "删除对话"}
+                        aria-label={confirmingId === session.id ? "再次点击确认删除对话" : "删除对话"}
+                      >
+                        {confirmingId === session.id && <span className="animate-pulse px-1 text-xs font-bold uppercase">Sure?</span>}
+                        <Trash2 size={14} />
+                      </button>
+                    )}
+                  />
+                ))}
               </div>
-            ))}
+            )}
           </>
         ) : viewMode === 'graph' ? (
-          <div className="w-full text-center py-20 px-8 flex flex-col items-center">
+          <div className="flex w-full flex-col items-center px-4 py-16 text-center">
             <Network size={40} className="text-primeAccent mb-4 animate-pulse" />
             <h3 className="text-textPrimary font-medium mb-2">进入全景知识图谱</h3>
             <p className="text-textMuted text-xs">通过节点引力洞见记忆间的连结。</p>
           </div>
         ) : viewMode === 'lab' ? (
           <div className="w-full h-full flex flex-col relative overflow-hidden">
-            <div className="p-2 border-b border-borderSubtle text-xs font-bold text-textTertiary flex items-center gap-2 mb-3 shrink-0">
-              <Files size={14} /> 素材卡片 ({labBasket.length})
+            <div className="mx-2 mb-2 flex shrink-0 items-center gap-2 border-b border-borderSubtle p-2 text-xs font-bold text-textTertiary">
+              <Files size={14} /> 素材列表 ({labBasket.length})
             </div>
 
-            {/* 上半部分素材卡片列表，占满剩余高度，溢出滚动 */}
-            <div className="flex-1 overflow-y-auto space-y-3 custom-scrollbar pr-2 min-h-0">
+            {/* 上半部分素材列表，占满剩余高度，溢出滚动 */}
+            <div className="flex min-h-0 flex-1 flex-col divide-y divide-borderSubtle/60 overflow-y-auto custom-scrollbar">
               {labBasket.length === 0 ? (
-                <div className="py-20 px-6 flex flex-col items-center text-center">
+                <div className="flex flex-col items-center px-4 py-12 text-center">
                   <div className="w-12 h-12 rounded-2xl bg-primeAccent/5 flex items-center justify-center mb-4 border border-primeAccent/10">
                     <Beaker size={20} className="text-primeAccent/40" />
                   </div>
                   <h3 className="text-sm font-bold mb-2 text-textPrimary">实验室目前是空的</h3>
                   <p className="text-[11px] text-textMuted leading-relaxed">
-                    请先在主列表中点击碎片卡片右上角的 <span className="text-primeAccent px-1.5 py-0.5 bg-primeAccent/10 rounded border border-primeAccent/20">烧杯图标</span> 挑选待处理的素材。
+                    请先在主列表中点击条目右侧的 <span className="text-primeAccent px-1.5 py-0.5 bg-primeAccent/10 rounded border border-primeAccent/20">烧杯图标</span> 挑选待处理的素材。
                   </p>
                   <button
                     onClick={() => setViewMode('notes')}
-                    className="mt-6 text-[11px] text-primeAccent font-bold uppercase tracking-widest hover:underline"
+                    className="mt-4 text-[11px] font-bold uppercase tracking-widest text-primeAccent transition-all duration-200 hover:underline active:scale-[0.98]"
                   >
                     前往挑选素材 →
                   </button>
@@ -596,7 +526,7 @@ export default function Sidebar({
                   return (
                     <div
                       key={note.id}
-                      className="p-4 rounded-xl bg-transparent ring-1 ring-borderSubtle/50 relative group cursor-help transition-all duration-300 hover:bg-accent-subtle/50 hover:ring-borderSubtle active:scale-[0.98] overflow-hidden flex flex-col shrink-0 min-w-0"
+                      className="group relative flex min-w-0 shrink-0 cursor-help items-center justify-between gap-2 px-2 py-2 transition-colors duration-200 hover:bg-bgHover"
                       onMouseEnter={(e) => {
                         setHoveredNote(note);
                         const cardRect = e.currentTarget.getBoundingClientRect();
@@ -607,21 +537,18 @@ export default function Sidebar({
                         });
                       }}
                     >
-                      {/* 优雅的左侧修饰线，代替生硬的 border-l */}
-                      <div className="absolute left-0 top-0 bottom-0 w-[3px] bg-primeAccent/30 group-hover:bg-primeAccent/60 transition-colors"></div>
+                      <h3 className="min-w-0 flex-1 truncate text-[13px] font-semibold leading-5 text-textSecondary transition-colors group-hover:text-textPrimary">
+                        {note.original_name}
+                      </h3>
                       <button
+                        type="button"
                         onClick={() => toggleLabItem(note.id)}
-                        className="absolute top-2 right-2 opacity-0 group-hover:opacity-100 text-red-400 z-10 p-1 hover:bg-red-500/10 rounded"
+                        className="shrink-0 rounded-md p-1.5 text-textTertiary transition-all duration-200 hover:bg-red-400/10 hover:text-red-400 active:scale-[0.98]"
                         title="移除"
+                        aria-label={`移除 ${note.original_name}`}
                       >
                         <Trash2 size={12} />
                       </button>
-                      <h3 className="text-xs font-bold text-primeAccent/80 mb-2 truncate pr-6">
-                        {note.original_name}
-                      </h3>
-                      <p className="text-[11px] text-textTertiary line-clamp-4 italic">
-                        {note.ai_summary || "正在提取摘要..."}
-                      </p>
                     </div>
                   );
                 })
@@ -629,7 +556,7 @@ export default function Sidebar({
             </div>
 
             {/* 下半部分：固定在底部的 WIKI 关联配置面板 (归属切换固定在底部，已有 WIKI 下拉选择展现在上方) */}
-            <div className="border-t border-borderSubtle pt-4 mt-auto flex flex-col gap-3 shrink-0 bg-modal relative">
+            <div className="relative mx-2 mt-auto flex shrink-0 flex-col gap-3 border-t border-borderSubtle bg-modal pt-3">
 
               {/* 1. 追加至已有 WIKI 选择下拉面板 (在按钮上方展开) */}
               {labWikiMode === 'append' && (
@@ -787,32 +714,24 @@ export default function Sidebar({
                   <RefreshCcw size={16} className="animate-spin" />
               </div>
             ) : filteredWikiEntities.length === 0 ? (
-              <div className="py-10 text-center text-[12px] text-textMuted flex flex-col items-center">
+              <div className="flex flex-col items-center py-10 text-center text-xs text-textMuted">
                   <BookOpen size={24} className="mb-2 opacity-20" />
                   暂无百科词条
               </div>
             ) : (
-              filteredWikiEntities.map((wiki) => {
+              <div className="flex flex-col divide-y divide-borderSubtle/60">
+                {filteredWikiEntities.map((wiki) => {
                   const isSelected = selectedItem?.type === 'wiki' && selectedItem.id === wiki.id;
                   return (
-                      <div
+                      <SimpleListRow
                           key={wiki.id}
-                          onClick={() => setSelectedItem({ type: 'wiki', id: wiki.id, name: wiki.name, summary: wiki.summary })}
-                          className={`p-4 rounded-xl transition-all duration-300 flex flex-col shrink-0 min-w-0 cursor-pointer relative overflow-hidden active:scale-[0.98] ${
-                              isSelected
-                                  ? 'bg-primeAccent/10 shadow-[0_4px_20px_rgba(255,215,0,0.06)] ring-1 ring-primeAccent/30'
-                                  : 'bg-transparent hover:bg-accent-subtle/50 text-textSecondary ring-1 ring-borderSubtle/50 hover:ring-borderSubtle hover:shadow-sm'
-                          } group`}
-                      >
-                          <h3 className={`text-[14px] font-bold line-clamp-1 mb-1 transition-colors ${isSelected ? 'text-primeAccent' : 'text-textPrimary group-hover:text-primeAccent/80'}`}>
-                              {wiki.name}
-                          </h3>
-                          <p className="text-[11px] text-textTertiary line-clamp-2 leading-relaxed">
-                              {wiki.summary || "暂无摘要"}
-                          </p>
-                      </div>
+                          title={wiki.name}
+                          selected={isSelected}
+                          onActivate={() => setSelectedItem({ type: 'wiki', id: wiki.id, name: wiki.name, summary: wiki.summary })}
+                      />
                   );
-              })
+                })}
+              </div>
             )}
           </>
         ) : null}
@@ -846,13 +765,13 @@ export default function Sidebar({
       )}
 
       {!showTrash && viewMode === 'notes' && (
-        <div className="px-4 pt-4 pb-6 border-t bg-modal shrink-0 border-borderSubtle">
+        <div className="shrink-0 border-t border-borderSubtle bg-modal px-4 pb-4 pt-3">
           <input type="file" accept="image/*,.pdf,.docx,.txt,.ini,.yml,.yaml,.md,.json,.xml,.csv" ref={fileInputRef} onChange={handleUpload} className="hidden" />
 
 
 
           <div className="flex gap-2">
-            <button onClick={() => fileInputRef.current?.click()} disabled={uploading} className="flex-1 flex items-center justify-center gap-2 border border-borderSubtle py-3 rounded-lg text-textSecondary hover:text-textPrimary hover:bg-bgHover transition-all text-[12px]">
+            <button onClick={() => fileInputRef.current?.click()} disabled={uploading} className="flex flex-1 items-center justify-center gap-2 rounded-lg border border-borderSubtle py-2 text-xs text-textSecondary transition-all duration-200 hover:bg-bgHover hover:text-textPrimary active:scale-[0.98]">
               {uploading ? "吸入中..." : <><UploadCloud size={14} /> 上传文件</>}
             </button>
             <button
@@ -862,12 +781,63 @@ export default function Sidebar({
                 setTextSubmitting(false);
               }}
               disabled={textSubmitting}
-              className={`flex-1 flex items-center justify-center gap-2 border py-3 rounded-lg text-textSecondary hover:text-textPrimary transition-all text-[12px] ${textSubmitting ? 'border-primeAccent/50 bg-primeAccent/10 text-primeAccent' : 'border-borderSubtle bg-sidebar'}`}
+              className={`flex flex-1 items-center justify-center gap-2 rounded-lg border py-2 text-xs text-textSecondary transition-all duration-200 hover:text-textPrimary active:scale-[0.98] ${textSubmitting ? 'border-primeAccent/50 bg-primeAccent/10 text-primeAccent' : 'border-borderSubtle bg-sidebar hover:bg-bgHover'}`}
             >
               <Plus size={14} /> 新增文档
             </button>
           </div>
         </div>
+      )}
+    </div>
+  );
+}
+
+function getDateWatermark(value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+  return {
+    label: `${String(date.getMonth() + 1).padStart(2, '0')}.${String(date.getDate()).padStart(2, '0')}`,
+    dateTime: date.toISOString(),
+    title: date.toLocaleString('zh-CN', { hour12: false }),
+  };
+}
+
+// 左侧列表统一为单行目录条目，仅保留标题、必要元信息与操作。
+function SimpleListRow({ title, meta, watermark, selected = false, onActivate, trailing }) {
+  return (
+    <div
+      className={`group relative flex min-w-0 shrink-0 items-center overflow-hidden transition-colors duration-200 ${
+        selected ? 'bg-primeAccent/10' : 'bg-transparent hover:bg-bgHover'
+      }`}
+    >
+      {selected && (
+        <span aria-hidden="true" className="absolute inset-y-1 left-0 w-0.5 rounded-r bg-primeAccent" />
+      )}
+      {watermark && (
+        <time
+          dateTime={watermark.dateTime}
+          title={watermark.title}
+          className="pointer-events-none absolute right-9 top-1/2 z-0 -translate-y-1/2 select-none whitespace-nowrap font-mono text-2xl font-black italic leading-none tracking-tighter text-primeAccent/15 opacity-0 transition-opacity duration-200 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100"
+        >
+          {watermark.label}
+        </time>
+      )}
+      <button
+        type="button"
+        aria-current={selected ? 'true' : undefined}
+        onClick={onActivate}
+        className="relative z-10 flex min-w-0 flex-1 items-center gap-2 px-2 py-2 text-left outline-none transition-all duration-200 active:scale-[0.98] focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primeAccent/60"
+      >
+        <span className={`min-w-0 flex-1 truncate text-[13px] font-semibold leading-5 transition-colors ${
+          selected ? 'text-primeAccent' : 'text-textPrimary group-hover:text-primeAccent/80'
+        }`}>
+          {title}
+        </span>
+        {meta && <span className="shrink-0 text-[11px] text-textMuted">{meta}</span>}
+      </button>
+      {trailing && (
+        <div className="relative z-10 flex shrink-0 items-center pr-2">{trailing}</div>
       )}
     </div>
   );
@@ -909,13 +879,13 @@ function ImageGenSidebarItem() {
   };
 
   return (
-    <div className="w-full h-full flex flex-col gap-5 animate-in fade-in slide-in-from-left-4 duration-500 pb-6 px-1">
+    <div className="flex h-full w-full animate-in flex-col gap-4 px-2 pb-4 slide-in-from-left-4 duration-500 fade-in">
       <div className="flex flex-col gap-2">
         <label className="text-[10px] uppercase tracking-wider font-bold text-textTertiary">引擎 MODEL</label>
         <select
           value={model}
           onChange={e => setModel(e.target.value)}
-          className="w-full p-2.5 rounded-xl border text-xs appearance-none outline-none transition-all bg-sidebar border-borderSubtle focus:border-primeAccent/50"
+          className="w-full rounded-lg border border-borderSubtle bg-sidebar p-2 text-xs outline-none transition-all duration-200 appearance-none focus:border-primeAccent/50"
         >
           <option value="gpt-image-2">GPT Image 2</option>
           <option value="flux">Flux AI</option>
@@ -966,7 +936,7 @@ function ImageGenSidebarItem() {
             onChange={e => setPrompt(e.target.value)}
             placeholder="你想生成的画面..."
             rows={6}
-            className="w-full flex-1 p-4 bg-transparent outline-none resize-none custom-scrollbar text-[13px] leading-relaxed"
+            className="w-full flex-1 resize-none bg-transparent p-3 text-[13px] leading-relaxed outline-none custom-scrollbar"
           />
           <div className="p-3 border-t flex justify-between items-center shrink-0 border-borderSubtle">
             <span className="text-[10px] text-textMuted uppercase font-mono tracking-widest pl-1">Image<br />Gen</span>
@@ -984,4 +954,3 @@ function ImageGenSidebarItem() {
     </div>
   );
 }
-

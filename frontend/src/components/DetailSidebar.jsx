@@ -10,9 +10,9 @@ function PreviewOverlay({ previewItem, setPreviewItem, onNavigate, copiedId, han
   if (!previewItem) return null;
 
   return (
-    <div className="absolute top-0 bottom-0 right-0 lg:right-[280px] xl:right-[360px] w-[600px] bg-panel/95 backdrop-blur-xl border-r border-borderSubtle/60 shadow-2xl flex flex-col animate-in slide-in-from-left duration-300 z-40">
+    <div className="absolute top-0 bottom-0 right-0 lg:right-[280px] xl:right-[320px] w-[600px] bg-panel/95 backdrop-blur-xl border-r border-borderSubtle/60 shadow-2xl flex flex-col animate-in slide-in-from-left duration-300 z-40">
       {/* 头部 */}
-      <div className="px-5 py-3 border-b border-borderSubtle/40 flex items-center justify-between shrink-0">
+      <div className="px-4 py-3 border-b border-borderSubtle/40 flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2">
           <div className="p-1.5 rounded-lg bg-primeAccent/10 border border-primeAccent/20">
             <FileText size={14} className="text-primeAccent" />
@@ -33,17 +33,17 @@ function PreviewOverlay({ previewItem, setPreviewItem, onNavigate, copiedId, han
       </div>
 
       {/* 内容区 - Markdown 渲染 */}
-      <div className="flex-1 overflow-y-auto custom-scrollbar p-5">
+      <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
         <div className="bg-sidebar/40 border border-borderSubtle/40 rounded-xl overflow-hidden">
           <MarkdownRenderer
             content={previewItem.ocr_text || previewItem.ai_summary || '（暂无内容）'}
-            className="p-5 text-[14px] leading-relaxed"
+            className="p-4 text-[14px] leading-relaxed"
           />
         </div>
       </div>
 
       {/* 操作栏 */}
-      <div className="shrink-0 px-5 py-3 border-t border-borderSubtle/40 flex items-center gap-3">
+      <div className="shrink-0 px-4 py-3 border-t border-borderSubtle/40 flex items-center gap-3">
         <button
           onClick={() => handleCopy(previewItem.ocr_text || previewItem.ai_summary, previewItem.id)}
           className={`flex items-center gap-2 px-3 py-2 rounded-lg text-[11px] font-medium border transition-all ${
@@ -270,7 +270,7 @@ function WikiSidebarContent({
   const parents = item.parents || [];
 
   return (
-    <div className="w-full lg:w-[280px] xl:w-[360px] shrink-0 flex flex-col flex-none h-auto lg:h-full relative border-t lg:border-t-0 lg:border-l border-borderSubtle" style={{ backgroundColor: 'var(--bg-base)' }}>
+    <div className="w-full lg:w-[280px] xl:w-[320px] shrink-0 flex flex-col flex-none h-auto lg:h-full relative border-t lg:border-t-0 lg:border-l border-borderSubtle" style={{ backgroundColor: 'var(--bg-base)' }}>
       <TocOverlay showToC={showToC} setShowToC={setShowToC} tocContent={tocContent} tocContainerRef={tocContainerRef} />
 
       {/* 溯源预览浮动框 - 着右侧边栏左边缘 */}
@@ -283,7 +283,7 @@ function WikiSidebarContent({
       />
 
       {/* 顶部标题栏 - 只保留操作按钮 */}
-      <div className="shrink-0 px-4 py-3 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
+      <div className="shrink-0 px-3 py-2 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
         <HeaderActions
           item={item}
           showTrash={showTrash}
@@ -297,10 +297,10 @@ function WikiSidebarContent({
       </div>
 
       {/* 溯源碎片列表 */}
-      <div className="flex-1 overflow-y-auto custom-scrollbar p-3 flex flex-col gap-2.5">
+      <div className="flex-1 overflow-y-auto custom-scrollbar p-3 flex flex-col gap-2">
 
         {/* 溯源档案标题行 */}
-        <div className="flex items-center justify-between px-1 py-1.5">
+        <div className="flex items-center justify-between px-1 py-1">
           <div className="flex items-center gap-2 min-w-0">
             <GitBranch size={12} className="text-primeAccent shrink-0" />
             <span className="text-[12px] font-semibold text-textSecondary truncate">溯源档案</span>
@@ -328,7 +328,7 @@ function WikiSidebarContent({
               <button
                 key={p.id}
                 onClick={() => setPreviewItem(p)}
-                className="w-full rounded-xl border border-borderSubtle bg-card hover:border-primeAccent/20 transition-all duration-200 px-3 py-2.5 flex items-start gap-2.5 group/card text-left"
+                className="w-full rounded-xl border border-borderSubtle bg-card hover:border-primeAccent/20 transition-all duration-200 px-3 py-2 flex items-start gap-2 group/card text-left active:scale-[0.98]"
               >
                 {/* 序号徽章 */}
                 <span className="shrink-0 mt-0.5 w-5 h-5 rounded-md flex items-center justify-center text-[9px] font-extrabold font-mono bg-primeAccent/10 border border-primeAccent/20 text-primeAccent/60 group-hover/card:bg-primeAccent/15 group-hover/card:text-primeAccent transition-colors">
@@ -356,7 +356,7 @@ function WikiSidebarContent({
 
 
         {/* 底部留白 */}
-        <div className="h-4 shrink-0" />
+        <div className="h-2 shrink-0" />
       </div>
     </div>
   );
@@ -411,7 +411,7 @@ function NormalSidebarContent({
   const showParents = hasParents && (!hasRelated || activeConnectionTab === 'lineage');
 
   return (
-    <div className="w-full lg:w-[280px] xl:w-[360px] shrink-0 flex flex-col flex-none h-auto lg:h-full relative border-t lg:border-t-0 lg:border-l border-borderSubtle" style={{ backgroundColor: 'var(--bg-base)' }}>
+    <div className="w-full lg:w-[280px] xl:w-[320px] shrink-0 flex flex-col flex-none h-auto lg:h-full relative border-t lg:border-t-0 lg:border-l border-borderSubtle" style={{ backgroundColor: 'var(--bg-base)' }}>
       <PreviewOverlay
          previewItem={previewItem}
          setPreviewItem={setPreviewItem}
@@ -422,7 +422,7 @@ function NormalSidebarContent({
       <TocOverlay showToC={showToC} setShowToC={setShowToC} tocContent={tocContent} tocContainerRef={tocContainerRef} />
 
       {/* 顶部标题栏 */}
-      <div className="shrink-0 px-4 py-3 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
+      <div className="shrink-0 px-3 py-2 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
         <HeaderActions
           item={item}
           showTrash={showTrash}
@@ -436,7 +436,7 @@ function NormalSidebarContent({
       </div>
 
       {/* 可滚动内容区 */}
-      <div className="flex-none lg:flex-1 overflow-visible lg:overflow-y-auto p-5 custom-scrollbar scrollbar-hide flex flex-col gap-4">
+      <div className="flex-none lg:flex-1 overflow-visible lg:overflow-y-auto px-4 py-3 custom-scrollbar scrollbar-hide flex flex-col gap-3">
 
         {/* 区块 1: 源视觉预览 */}
         {item.file_type?.includes('image') && (
@@ -486,7 +486,7 @@ function NormalSidebarContent({
              </div>
              <div className="flex flex-col gap-2">
                {relatedWikis.map(wiki => (
-                 <div key={wiki.id} className="bg-sidebar border border-borderSubtle/50 rounded-lg p-2.5 transition-all hover:border-primeAccent/30 hover:shadow-sm group/wiki">
+                 <div key={wiki.id} className="bg-sidebar border border-borderSubtle/50 rounded-lg p-2 transition-all hover:border-primeAccent/30 hover:shadow-sm group/wiki">
                     <div className="text-[12px] font-semibold text-textSecondary group-hover/wiki:text-primeAccent transition-colors">
                       {wiki.name}
                     </div>
@@ -503,7 +503,7 @@ function NormalSidebarContent({
         {(hasRelated || hasParents) && (
           <div className="pt-1 animate-in fade-in slide-in-from-top-2 duration-700">
             {showTabs && (
-              <div className="flex bg-sidebar rounded-lg p-0.5 mb-3 border border-borderSubtle">
+              <div className="flex bg-sidebar rounded-lg p-0.5 mb-2 border border-borderSubtle">
                 <button
                   onClick={() => setActiveConnectionTab('related')}
                   className={`flex-1 text-[10px] font-mono uppercase tracking-wider py-1.5 rounded-md transition-all flex items-center justify-center gap-1.5 ${activeConnectionTab === 'related'
@@ -538,12 +538,12 @@ function NormalSidebarContent({
                       <div
                         key={rel.id}
                         onClick={() => setPreviewItem(rel)}
-                        className="p-3 hover:bg-primeAccent/5 transition-colors cursor-pointer group/rel"
+                        className="px-3 py-2 hover:bg-primeAccent/5 transition-colors cursor-pointer group/rel"
                       >
                         <div className="text-[11px] text-textPrimary group-hover/rel:text-primeAccent transition-colors line-clamp-2 leading-snug">
                           {rel.ai_summary || rel.original_name}
                         </div>
-                        <div className="mt-2 text-[9px] font-mono text-textSecondary group-hover/rel:text-primeAccent transition-colors">
+                        <div className="mt-1 text-[9px] font-mono text-textSecondary group-hover/rel:text-primeAccent transition-colors">
                           {new Date(rel.created_at || rel.CreatedAt).toLocaleDateString()}
                         </div>
                       </div>
@@ -564,7 +564,7 @@ function NormalSidebarContent({
                       <div
                         key={p.id}
                         onClick={() => setPreviewItem(p)}
-                        className="p-3 hover:bg-primeAccent/10 transition-colors cursor-pointer group/node"
+                        className="px-3 py-2 hover:bg-primeAccent/10 transition-colors cursor-pointer group/node"
                       >
                         <div className="text-[11px] line-clamp-2 leading-relaxed text-textSecondary group-hover/node:text-textPrimary transition-colors">
                           {p.ai_summary || p.original_name || '未命名片段'}
@@ -586,7 +586,7 @@ function NormalSidebarContent({
       <div className="shrink-0 border-t border-borderSubtle bg-card shadow-[0_-4px_12px_rgba(0,0,0,0.08)]">
         <button
           onClick={() => setIsAnnotationExpanded(!isAnnotationExpanded)}
-          className="w-full flex items-center justify-between px-5 py-3 hover:bg-primeAccent/5 transition-colors group"
+          className="w-full flex items-center justify-between px-4 py-2 hover:bg-primeAccent/5 transition-colors group"
         >
           <div className="flex items-center gap-2">
             <ClipboardEdit size={13} className="text-primeAccent" />
@@ -606,7 +606,7 @@ function NormalSidebarContent({
         </button>
 
         {isAnnotationExpanded && (
-          <div className="px-5 pb-4 flex flex-col gap-3 animate-in fade-in slide-in-from-bottom-2 duration-200">
+          <div className="px-4 pb-3 flex flex-col gap-3 animate-in fade-in slide-in-from-bottom-2 duration-200">
             <textarea
               value={annotation}
               onChange={(e) => setAnnotation(e.target.value)}

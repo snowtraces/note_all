@@ -68,9 +68,9 @@ export default function WikiView({ selectedItem, onClose }) {
                         </div>
 
                         {/* 右侧边栏：知识来源与引证 */}
-                        <div className="w-full lg:w-[280px] xl:w-[360px] shrink-0 border-t lg:border-t-0 lg:border-l border-borderSubtle bg-sidebar/30 relative flex flex-col h-full">
+                        <div className="w-full lg:w-[280px] xl:w-[320px] shrink-0 border-t lg:border-t-0 lg:border-l border-borderSubtle bg-sidebar/30 relative flex flex-col h-full">
                             {/* 顶部标题栏 (功能按钮) */}
-                            <div className="shrink-0 px-4 py-3 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
+                            <div className="shrink-0 px-3 py-2 border-b border-borderSubtle/60 flex items-center justify-end bg-sidebar/50">
                                 <div className="flex items-center gap-1.5 overflow-x-auto scrollbar-none flex-nowrap min-w-0 justify-end w-full select-none py-0.5">
                                     {/* 合并按钮 */}
                                     <button
@@ -133,8 +133,8 @@ export default function WikiView({ selectedItem, onClose }) {
                                 </div>
                             )}
 
-                            <div className="flex-1 overflow-y-auto custom-scrollbar p-6">
-                                <h3 className="text-sm font-bold text-textPrimary mb-4 flex items-center gap-2">
+                            <div className="flex-1 overflow-y-auto custom-scrollbar p-4">
+                                <h3 className="text-sm font-bold text-textPrimary mb-3 flex items-center gap-2">
                                     <BookOpen size={16} className="text-primeAccent" />
                                     知识来源与引证
                                 </h3>
@@ -153,7 +153,7 @@ export default function WikiView({ selectedItem, onClose }) {
                                         ))}
                                     </div>
                                 ) : (
-                                    <div className="text-center text-textMuted text-xs py-8 bg-black/5 rounded-xl border border-dashed border-borderSubtle">
+                                    <div className="text-center text-textMuted text-xs py-6 bg-black/5 rounded-xl border border-dashed border-borderSubtle">
                                         无关联素材
                                     </div>
                                 )}
