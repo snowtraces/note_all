@@ -39,39 +39,39 @@ const LinkPreviewPortal = ({
       onMouseEnter={onMouseEnter}
       onMouseLeave={onMouseLeave}
       data-no-preview="true" // 整个预览卡片容器打上阻断标记，防止卡片内的一切元素再次激活预览
-      className="w-80 p-4 rounded-xl border border-borderSubtle bg-card/90 backdrop-blur-xl shadow-[0_20px_50px_rgba(0,0,0,0.3)] dark:shadow-[0_20px_50px_rgba(0,0,0,0.6)] animate-in fade-in zoom-in-95 duration-200 select-none pointer-events-auto"
+      className="w-80 p-4 rounded-xl border border-borderSubtle bg-card/90 backdrop-blur-xl shadow-lg card-rim animate-in fade-in zoom-in-95 duration-200 select-none pointer-events-auto"
     >
       {loading ? (
         /* 骨架屏状态 (Skeleton Loading Overlay) */
         <div className="animate-pulse space-y-3">
           <div className="flex items-center gap-2">
-            <div className="w-12 h-4 bg-slate-300/30 dark:bg-slate-700/30 rounded" />
+            <div className="w-12 h-4 bg-primeAccent/15 rounded" />
           </div>
-          <div className="h-5 bg-slate-300/40 dark:bg-slate-700/40 rounded w-5/6" />
+          <div className="h-5 bg-primeAccent/20 rounded w-5/6" />
           <div className="space-y-1.5 pt-1">
-            <div className="h-3 bg-slate-300/20 dark:bg-slate-700/20 rounded w-full" />
-            <div className="h-3 bg-slate-300/20 dark:bg-slate-700/20 rounded w-11/12" />
-            <div className="h-3 bg-slate-300/20 dark:bg-slate-700/20 rounded w-4/5" />
+            <div className="h-3 bg-primeAccent/10 rounded w-full" />
+            <div className="h-3 bg-primeAccent/10 rounded w-11/12" />
+            <div className="h-3 bg-primeAccent/10 rounded w-4/5" />
           </div>
-          <div className="h-3 bg-slate-300/10 dark:bg-slate-700/10 rounded w-1/3 pt-1" />
+          <div className="h-3 bg-primeAccent/5 rounded w-1/3 pt-1" />
         </div>
       ) : data?.type === 'internal' ? (
-        /* 1. 内部双链笔记展示卡片 (翡翠绿主题) */
+        /* 1. 内部双链笔记展示卡片 (跟随动态主题色) */
         <div className="space-y-2">
           <div className="flex items-start justify-between gap-2">
             {/* 分类 L1/L2 面包屑 */}
-            <div className="flex items-center gap-1.5 text-[10px] font-bold text-emerald-600 dark:text-emerald-400 bg-emerald-500/10 dark:bg-emerald-500/20 px-2 py-0.5 rounded-md inline-flex border border-emerald-500/15">
+            <div className="flex items-center gap-1.5 text-[10px] font-bold text-primeAccent bg-primeAccent/10 px-2 py-0.5 rounded-md inline-flex border border-primeAccent/20">
               <FolderOpen size={10} className="shrink-0" />
               <span className="truncate max-w-[200px]">{data.folder || '未分类'}</span>
             </div>
             
             {/* 内部跳转小指示器 (可点击) */}
             <a
-              href={data.url || `/note/${data.id}`}
+              href={data.url || `/notes/${data.id}`}
               onClick={handleInternalClick}
               data-no-preview="true" // 阻断递归激活
               title="在新面板打开笔记"
-              className="p-1 -mr-1 rounded-md hover:bg-emerald-500/10 text-textMuted hover:text-emerald-500 shrink-0 mt-0.5 transition-colors cursor-pointer flex items-center justify-center"
+              className="p-1 -mr-1 rounded-md hover:bg-primeAccent/10 text-textMuted hover:text-primeAccent shrink-0 mt-0.5 transition-all duration-200 active:scale-[0.98] cursor-pointer flex items-center justify-center"
             >
               <ExternalLink size={12} />
             </a>
@@ -79,12 +79,12 @@ const LinkPreviewPortal = ({
 
           {/* 标题 - 支持点击跳转 */}
           <h4 className="text-sm font-bold text-textPrimary tracking-tight line-clamp-1 leading-snug flex items-center gap-1.5">
-            <FileText size={14} className="text-emerald-500 shrink-0" />
+            <FileText size={14} className="text-primeAccent shrink-0" />
             <a 
-              href={data.url || `/note/${data.id}`}
+              href={data.url || `/notes/${data.id}`}
               onClick={handleInternalClick}
               data-no-preview="true" // 阻断递归激活
-              className="truncate hover:text-emerald-500 hover:underline transition-colors cursor-pointer"
+              className="truncate hover:text-primeAccent hover:underline transition-all duration-200 cursor-pointer"
             >
               {data.title}
             </a>
@@ -102,11 +102,11 @@ const LinkPreviewPortal = ({
           </div>
         </div>
       ) : (
-        /* 2. 外部超链接展示卡片 (深邃蓝/靛蓝主题) */
+        /* 2. 外部超链接展示卡片 (跟随动态主题色) */
         <div className="space-y-2">
           <div className="flex items-start justify-between gap-2">
             {/* 外部网站域名或名称徽章 */}
-            <div className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-500/10 dark:bg-indigo-500/20 px-2 py-0.5 rounded-md inline-flex border border-indigo-500/15 max-w-[180px]">
+            <div className="flex items-center gap-1.5 text-[10px] font-bold text-primeAccent bg-primeAccent/10 px-2 py-0.5 rounded-md inline-flex border border-primeAccent/20 max-w-[180px]">
               <Globe size={10} className="shrink-0" />
               <span className="truncate">{data?.site_name || '外部网页'}</span>
             </div>
@@ -118,7 +118,7 @@ const LinkPreviewPortal = ({
               rel="noopener noreferrer"
               data-no-preview="true" // 阻断递归激活
               title="在新窗口打开网页"
-              className="p-1 -mr-1 rounded-md hover:bg-indigo-500/10 text-textMuted hover:text-indigo-500 shrink-0 mt-0.5 transition-colors cursor-pointer flex items-center justify-center"
+              className="p-1 -mr-1 rounded-md hover:bg-primeAccent/10 text-textMuted hover:text-primeAccent shrink-0 mt-0.5 transition-all duration-200 active:scale-[0.98] cursor-pointer flex items-center justify-center"
             >
               <ExternalLink size={12} />
             </a>
@@ -133,7 +133,7 @@ const LinkPreviewPortal = ({
                   target="_blank" 
                   rel="noopener noreferrer" 
                   data-no-preview="true" // 阻断递归激活
-                  className="hover:text-indigo-500 hover:underline transition-colors cursor-pointer"
+                  className="hover:text-primeAccent hover:underline transition-all duration-200 cursor-pointer"
                 >
                   {data?.title || '未命名的网页'}
                 </a>

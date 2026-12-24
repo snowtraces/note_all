@@ -57,12 +57,30 @@ const resolveCitationId = (target, references) => {
 
 const escapeMarkdownLabel = (text) => String(text).replace(/([\\\[\]])/g, '\\$1');
 
+const decorateMentionElements = (container) => {
+  if (!container) return;
+  container.querySelectorAll('code').forEach(code => {
+    if (code.textContent.includes('🛠️')) {
+      code.classList.add('tool-mention-chip');
+    }
+  });
+  container.querySelectorAll('a').forEach(a => {
+    const href = a.getAttribute('href') || '';
+    if (a.textContent.includes('📄') || href.startsWith('/notes/') || href.startsWith('#mention-')) {
+      a.classList.add('mention-chip');
+      if (href.startsWith('#mention-')) {
+        a.classList.add('mention-chip--static');
+      }
+    }
+  });
+};
+
 const preprocessContent = (text, references = [], streaming = false) => {
   if (!text) return '';
   // [[tool:xxx]] → 使用中文名称的行内工具徽标，不直接暴露内部命令 ID
   let processed = text.replace(/\[\[tool:([a-zA-Z0-9_]+)\]\]/g, (_, toolId) => `\`🛠️ ${getMentionToolTitle(toolId)}\``);
   // [[note:id|title]] → 可直接打开对应笔记的引用胶囊
-  processed = processed.replace(/\[\[note:(\d+)\|(.*?)\]\]/g, '[📄 $2](/note/$1)');
+  processed = processed.replace(/\[\[note:(\d+)\|(.*?)\]\]/g, '[📄 $2](/notes/$1)');
 
   // 通用 [[笔记标题]] / [[标题|别名]] → 特殊引用胶囊，不再把原始双方括号直接展示给用户。
   processed = processed.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawInner) => {
@@ -73,7 +91,7 @@ const preprocessContent = (text, references = [], streaming = false) => {
     const safeLabel = escapeMarkdownLabel(label);
     const noteId = resolveCitationId(target, references);
     if (noteId) {
-      return `[📄 ${safeLabel}](/note/${noteId})`;
+      return `[📄 ${safeLabel}](/notes/${noteId})`;
     }
     return `[📄 ${safeLabel}](#mention-${encodeURIComponent(target)})`;
   });
@@ -88,8 +106,8 @@ const preprocessContent = (text, references = [], streaming = false) => {
 const StreamingMarkdownRenderer = React.memo(({ processedContent, className = '' }) => {
   const components = React.useMemo(() => ({
     a: ({ node, href = '', children, ...props }) => {
-      if (href.startsWith('/note/')) {
-        const noteId = href.match(/\/note\/(\d+)/)?.[1];
+      if (href.startsWith('/notes/')) {
+        const noteId = href.match(/\/notes\/(\d+)/)?.[1];
         return (
           <a
             {...props}
@@ -148,6 +166,23 @@ const MarkdownRenderer = React.memo(({ content, references = [], streaming = fal
 const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', searchQuery = '', activeSearchIndex = 0, onTotalMatchesChange, isRegex = false }) => {
   const containerRef = useRef(null);
 
+  const handleContentClick = (event) => {
+    const anchor = event.target.closest?.('a');
+    if (!anchor || !containerRef.current?.contains(anchor)) return;
+    const href = anchor.getAttribute('href') || '';
+    if (href.startsWith('/notes/')) {
+      const noteId = href.match(/\/notes\/(\d+)/)?.[1];
+      if (noteId) {
+        event.preventDefault();
+        event.stopPropagation();
+        window.dispatchEvent(new CustomEvent('open-note', { detail: { id: parseInt(noteId, 10) } }));
+      }
+    } else if (href.startsWith('#mention-')) {
+      event.preventDefault();
+      event.stopPropagation();
+    }
+  };
+
   const editor = useEditor({
     editable: false,
     extensions: getCommonExtensions(),
@@ -168,6 +203,7 @@ const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', s
              editor.commands.setContent(processedContent || '', false, {
                parseOptions: { preserveWhitespace: 'full' },
              });
+             decorateMentionElements(containerRef.current);
            }
          });
        }
@@ -220,54 +256,17 @@ const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', s
     }
   }, [activeSearchIndex, searchQuery, editor]);
 
-  // 对提及（工具/笔记）进行二次精细化 DOM 渲染和交互绑定
+  // 对提及（工具/笔记）补充胶囊样式类；点击行为由容器事件委托处理，避免内容重设后失效
   useEffect(() => {
     if (editor && containerRef.current) {
-      const container = containerRef.current;
-
-      // 1. 处理所有工具提及 (code tags starting with 🛠️)
-      const codes = container.querySelectorAll('code');
-      codes.forEach(code => {
-        if (code.textContent.includes('🛠️')) {
-          code.classList.add('tool-mention-chip');
-        }
-      });
-
-      // 2. 处理所有笔记提及 (a tags starting with 📄 or having href /note/)
-      const links = container.querySelectorAll('a');
-      links.forEach(a => {
-        const href = a.getAttribute('href') || '';
-        if (a.textContent.includes('📄') || href.startsWith('/note/') || href.startsWith('#mention-')) {
-          const match = href.match(/\/note\/(\d+)/);
-          const noteId = match ? match[1] : null;
-
-          a.classList.add('mention-chip');
-
-          if (noteId) {
-            a.onclick = (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              // 分发全局事件，拉起笔记详情
-              const event = new CustomEvent('open-note', { detail: { id: parseInt(noteId) } });
-              window.dispatchEvent(event);
-            };
-          } else {
-            a.classList.add('mention-chip--static');
-            a.onclick = (e) => {
-              e.preventDefault();
-              e.stopPropagation();
-            };
-          }
-        }
-      });
+      decorateMentionElements(containerRef.current);
     }
   }, [editor, processedContent]);
 
   useEffect(() => {
     if (editor && containerRef.current) {
+      const container = containerRef.current;
       const updateIds = () => {
-        const container = containerRef.current;
-        if (!container) return;
         const headings = container.querySelectorAll('h1, h2, h3');
         headings.forEach(h => {
           const text = h.textContent || '';
@@ -280,11 +279,13 @@ const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', s
 
       const observer = new MutationObserver(() => {
         updateIds();
+        decorateMentionElements(container);
       });
 
-      observer.observe(containerRef.current, { childList: true, subtree: true });
+      observer.observe(container, { childList: true, subtree: true });
 
       updateIds();
+      decorateMentionElements(container);
       
       const timer = setTimeout(updateIds, 100);
 
@@ -298,7 +299,7 @@ const TipTapMarkdownRenderer = React.memo(({ processedContent, className = '', s
   if (!editor) return null;
 
   return (
-    <div ref={containerRef} className={`markdown-renderer-wrapper ${className}`}>
+    <div ref={containerRef} onClick={handleContentClick} className={`markdown-renderer-wrapper ${className}`}>
       <EditorContent editor={editor} />
     </div>
   );

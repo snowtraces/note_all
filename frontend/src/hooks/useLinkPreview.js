@@ -1,56 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { getNote } from '../api/noteApi';
 import { request } from '../api/client';
-
-/**
- * 格式化 ISO 日期为相对可读的友好时间 (例如 2小时前)
- */
-function formatFriendlyTime(isoString) {
-  if (!isoString) return '刚刚';
-  try {
-    const date = new Date(isoString);
-    const now = new Date();
-    const diffMs = now - date;
-    const diffMin = Math.floor(diffMs / 60000);
-    const diffHrs = Math.floor(diffMin / 60);
-    const diffDays = Math.floor(diffHrs / 24);
-
-    if (diffMin < 1) return '刚刚';
-    if (diffMin < 60) return `${diffMin} 分钟前`;
-    if (diffHrs < 24) return `${diffHrs} 小时前`;
-    if (diffDays < 30) return `${diffDays} 天前`;
-    return date.toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' });
-  } catch (e) {
-    return '未知时间';
-  }
-}
-
-/**
- * 兜底纯净文本抽取：清洗原始 Markdown 中的语法，提炼 150 字干净大纲
- */
-function cleanTextSnippet(markdown) {
-  if (!markdown) return '';
-  let text = markdown;
-  
-  // 1. 去除图片格式 ![alt](url)
-  text = text.replace(/!\[.*?\]\(.*?\)/g, '');
-  // 2. 将链接 [text](url) 替换为 text
-  text = text.replace(/\[(.*?)\]\(.*?\)/g, '$1');
-  // 3. 将双链笔记 [[note:id|title]] 替换为 title，[[tool:id]] 替换为 id
-  text = text.replace(/\[\[note:\d+\|(.*?)\]\]/g, '$1');
-  text = text.replace(/\[\[tool:(.*?)\]\]/g, '$1');
-  // 4. 去除 Markdown 标题符号
-  text = text.replace(/^(#+)\s+/gm, '');
-  // 5. 去除 Markdown 粗体/斜体/删除线 (*, **, _, ~)
-  text = text.replace(/(\*\*|\*|~~|_|`)/g, '');
-  // 6. 去除多余的空行和首尾空格
-  text = text.replace(/\n+/g, ' ').trim();
-  
-  if (text.length > 150) {
-    return text.substring(0, 150) + '...';
-  }
-  return text;
-}
+import { buildInternalNotePreview } from '../utils/linkPreview';
 
 /**
  * useLinkPreview - 全局事件委托链接悬停预览 Hook
@@ -91,8 +42,8 @@ export default function useLinkPreview() {
       // 如果没有 href，或者是在编辑器的操作栏/非内容超链接，跳过
       if (!href || href === '#' || href.startsWith('javascript:')) return;
 
-      // 仅处理内部笔记 /note/:id 或外部以 http/https 开头的有效网页
-      const isInternal = href.startsWith('/note/');
+      // 仅处理内部笔记 /notes/:id 或外部以 http/https 开头的有效网页
+      const isInternal = href.startsWith('/notes/');
       const isExternal = href.startsWith('http://') || href.startsWith('https://');
       if (!isInternal && !isExternal) return;
 
@@ -134,15 +85,7 @@ export default function useLinkPreview() {
             // 获取内部笔记详情
             const noteId = href.split('/')[2];
             const note = await getNote(noteId);
-            previewData = {
-              type: 'internal',
-              id: noteId,
-              url: href,
-              title: note.Title || note.OriginalName || '无标题笔记',
-              summary: note.Summary || cleanTextSnippet(note.Content),
-              folder: `${note.FolderL1} / ${note.FolderL2 || ''}`,
-              updatedAt: formatFriendlyTime(note.UpdatedAt),
-            };
+            previewData = buildInternalNotePreview(note, href);
           } else {
             // 混合架构：检查是否配置了 Cloudflare Worker 边缘代理地址
             const workerUrl = import.meta.env.VITE_CLOUDFLARE_WORKER_URL;

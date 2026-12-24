@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
 import 'katex/dist/katex.min.css';
 import './index.css';
 import { BookOpen } from 'lucide-react';
@@ -198,7 +198,12 @@ function AppContent() {
       setLabGenerating(false);
     }
   };
-  const chatEndRef = useRef(null);
+  const chatScrollRef = useRef(null);
+  const chatScrollPositionsRef = useRef(new Map());
+  const shouldStickToBottomRef = useRef(true);
+  const prevChatViewModeRef = useRef(viewMode);
+  const currentSessionIdRef = useRef(currentSessionId);
+  currentSessionIdRef.current = currentSessionId;
   const detailSaveRef = useRef(null);
   const [hasUnsavedDetail, setHasUnsavedDetail] = useState(false);
   const [pendingSelectItem, setPendingSelectItem] = useState(null);
@@ -236,13 +241,19 @@ function AppContent() {
           }
         } else if (routeViewMode === 'chats') {
           setSelectedItem(null);
-          if (routeSessionId) {
+          const targetSessionId = routeSessionId ? parseInt(routeSessionId, 10) : 0;
+          if (targetSessionId && targetSessionId === currentSessionId && chatHistory.length > 0) {
+            // 从笔记详情/浏览器返回同一会话：保留已加载消息与滚动位置，避免重新拉取后跳到底部
+          } else if (targetSessionId) {
+            shouldStickToBottomRef.current = true;
+            chatScrollPositionsRef.current.delete(targetSessionId);
             setLoading(true);
-            const messages = await getChatMessages(routeSessionId);
+            const messages = await getChatMessages(targetSessionId);
             setChatHistory(messages.map(m => ({ role: m.role, content: m.content, references: m.references })));
-            setCurrentSessionId(parseInt(routeSessionId));
+            setCurrentSessionId(targetSessionId);
             setLoading(false);
           } else {
+            chatScrollPositionsRef.current.delete(0);
             setChatHistory([]);
             setCurrentSessionId(0);
           }
@@ -271,9 +282,35 @@ function AppContent() {
     }
   });
 
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: askLoading ? 'auto' : 'smooth' });
-  }, [chatHistory, askLoading]);
+  const isChatNearBottom = (el) => el.scrollHeight - el.scrollTop - el.clientHeight <= 80;
+
+  const handleChatScroll = () => {
+    const el = chatScrollRef.current;
+    if (!el) return;
+    chatScrollPositionsRef.current.set(currentSessionIdRef.current, el.scrollTop);
+    shouldStickToBottomRef.current = isChatNearBottom(el);
+  };
+
+  useLayoutEffect(() => {
+    const el = chatScrollRef.current;
+    const wasInChat = prevChatViewModeRef.current === 'chats';
+    prevChatViewModeRef.current = viewMode;
+    if (!el || viewMode !== 'chats') return;
+
+    if (!wasInChat) {
+      const savedTop = chatScrollPositionsRef.current.get(currentSessionId);
+      if (savedTop != null) {
+        el.scrollTop = savedTop;
+        shouldStickToBottomRef.current = isChatNearBottom(el);
+        return;
+      }
+      shouldStickToBottomRef.current = true;
+    }
+
+    if (shouldStickToBottomRef.current) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [chatHistory, askLoading, viewMode, selectedItem, currentSessionId]);
 
   // Auth check on mount
   useEffect(() => {
@@ -398,7 +435,17 @@ function AppContent() {
       try {
         const noteData = await getNote(id);
         if (noteData) {
-          guardedSetSelectedItem(noteData);
+          if (viewMode === 'chats' && chatHistory.length > 0) {
+            // 在对话中点击预览/引证：用上层详情覆盖层打开笔记，保持对话视图与滚动位置
+            if (hasUnsavedDetail && selectedItem) {
+              setPendingSelectItem(noteData);
+              setShowSaveConfirm(true);
+            } else {
+              setSelectedItem(noteData);
+            }
+          } else {
+            guardedSetSelectedItem(noteData);
+          }
         }
       } catch (err) {
         console.error("Failed to open note from mention click:", err);
@@ -406,7 +453,7 @@ function AppContent() {
     };
     window.addEventListener('open-note', handleOpenNote);
     return () => window.removeEventListener('open-note', handleOpenNote);
-  }, []);
+  }, [viewMode, chatHistory.length, hasUnsavedDetail, selectedItem]);
 
   // 拦截切换：有未保存修改时弹窗确认
   const guardedSetSelectedItem = (nextItem) => {
@@ -493,6 +540,8 @@ function AppContent() {
     // 构建新的历史记录
     const newUserMsg = { role: 'user', content: q };
     const updatedHistory = [...activeHistory, newUserMsg];
+    shouldStickToBottomRef.current = true;
+    chatScrollPositionsRef.current.delete(activeSessionId);
     setChatHistory(updatedHistory);
     setAskLoading(true);
 
@@ -642,11 +691,19 @@ function AppContent() {
 
   const loadChatSession = async (id) => {
     if (!id) {
+      chatScrollPositionsRef.current.delete(0);
       setChatHistory([]);
       setCurrentSessionId(0);
       setViewMode('notes');
       return;
     }
+    if (id === currentSessionId && chatHistory.length > 0) {
+      setSelectedItem(null);
+      setViewMode('chats');
+      return;
+    }
+    shouldStickToBottomRef.current = true;
+    chatScrollPositionsRef.current.delete(id);
     setLoading(true);
     setSelectedItem(null);
     setViewMode('chats');
@@ -964,7 +1021,7 @@ function AppContent() {
              <ImageGenView active={viewMode === 'image_gen' && !selectedItem} />
           </div>
 
-          {!selectedItem && viewMode !== 'graph' && viewMode !== 'image_gen' && (
+          {viewMode !== 'graph' && viewMode !== 'image_gen' && (
             chatHistory.length > 0 && viewMode === 'chats' ? (
               <div className="relative w-full h-full flex flex-col overflow-hidden bg-sidebar">
                 {/* 顶栏 */}
@@ -990,7 +1047,11 @@ function AppContent() {
                 </div>
 
                 {/* 对话流 */}
-                <div className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-4 pb-20 md:px-10 md:pt-7 md:pb-24">
+                <div
+                  ref={chatScrollRef}
+                  onScroll={handleChatScroll}
+                  className="flex-1 overflow-y-auto custom-scrollbar px-4 pt-4 pb-20 md:px-10 md:pt-7 md:pb-24"
+                >
                   <div className="max-w-6xl mx-auto flex flex-col gap-6 md:gap-8">
                     {chatHistory.map((chat, idx) => {
                       const isConfirmMessage = chat.role === 'assistant' && chat.content.includes('需要确认：工具');
@@ -1052,7 +1113,6 @@ function AppContent() {
                         </div>
                       </div>
                     )}
-                    <div ref={chatEndRef} />
                   </div>
                 </div>
 
@@ -1073,7 +1133,7 @@ function AppContent() {
                   </div>
                 </div>
               </div>
-            ) : (
+            ) : !selectedItem ? (
               <EmptyState
                 onAsk={executeAskAI}
                 onItemClick={guardedSetSelectedItem}
@@ -1082,7 +1142,7 @@ function AppContent() {
                 labBasket={labBasket}
                 toggleLabItem={toggleLabItem}
               />
-            )
+            ) : null
           )}
         </div>
       </div>

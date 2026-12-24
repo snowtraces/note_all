@@ -704,7 +704,10 @@
 
 /* ============ 引用提及胶囊与轻量流式 Markdown ============ */
 
-.mention-chip {
+.mention-chip,
+.tiptap-content a.mention-chip,
+.tiptap-content a[href^="/notes/"],
+.tiptap-content a[href^="#mention-"] {
   display: inline-block;
   max-width: 100%;
   margin: 0 2px;
@@ -725,18 +728,23 @@
   transition: background-color 0.2s ease, border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
 }
 
-.mention-chip:hover {
+.mention-chip:hover,
+.tiptap-content a.mention-chip:hover,
+.tiptap-content a[href^="/notes/"]:hover,
+.tiptap-content a[href^="#mention-"]:hover {
   background: color-mix(in srgb, var(--prime-accent), transparent 84%);
   border-color: color-mix(in srgb, var(--prime-accent), transparent 55%);
   transform: translateY(-1px);
   box-shadow: 0 4px 12px color-mix(in srgb, var(--prime-accent), transparent 86%);
 }
 
-.mention-chip--static {
+.mention-chip--static,
+.tiptap-content a[href^="#mention-"] {
   cursor: default;
 }
 
-.mention-chip--static:hover {
+.mention-chip--static:hover,
+.tiptap-content a[href^="#mention-"]:hover {
   background: color-mix(in srgb, var(--prime-accent), transparent 91%);
   border-color: color-mix(in srgb, var(--prime-accent), transparent 78%);
   transform: none;
