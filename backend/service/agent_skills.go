@@ -109,6 +109,8 @@ func (s *LegacyToolSkill) Description() string {
 		return "分析文档间的关联关系"
 	case ToolSaveNote:
 		return "将当前对话的总结或指定内容保存为永久笔记"
+	case ToolSQLQuery:
+		return "对笔记数据库执行只读结构化查询（统计、计数、条件筛选、排序）"
 	}
 	return "基础能力工具"
 }
@@ -126,6 +128,8 @@ func (s *LegacyToolSkill) Usage() string {
 		return "{\"doc_id\": 1}"
 	case ToolSaveNote:
 		return "{\"title\": \"笔记标题\", \"content\": \"笔记内容\", \"tags\": \"标签1,标签2\"}"
+	case ToolSQLQuery:
+		return "{\"query\": \"本周新增了多少篇文章\"}"
 	}
 	return "{}"
 }
@@ -140,7 +144,7 @@ func (s *LegacyToolSkill) Execute(params map[string]interface{}) (ToolResult, er
 
 func (r *SkillRegistry) registerLegacySkills() {
 	executor := NewToolExecutor()
-	tools := []Tool{ToolSearch, ToolSummarize, ToolCompare, ToolGenerate, ToolAnalyze, ToolSaveNote}
+	tools := []Tool{ToolSearch, ToolSummarize, ToolCompare, ToolGenerate, ToolAnalyze, ToolSaveNote, ToolSQLQuery}
 	for _, t := range tools {
 		r.Register(&LegacyToolSkill{toolName: t, executor: executor})
 	}

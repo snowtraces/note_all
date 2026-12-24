@@ -84,6 +84,8 @@ func setupMockLLMServer(t *testing.T) *httptest.Server {
 			intent = "follow_up"
 		} else if containsAny(lowerQuery, "记", "存", "备忘") {
 			intent = "record"
+		} else if containsAny(lowerQuery, "它", "这个", "那个", "这些", "那些", "上面", "刚才", "继续", "表格化", "整理成列表", "详细说说") {
+			intent = "follow_up"
 		}
 
 		responseContent := `{

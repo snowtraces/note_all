@@ -24,6 +24,7 @@ const (
 	ToolGenerate  Tool = "generate"  // 生成内容
 	ToolAnalyze   Tool = "analyze"   // 分析关系
 	ToolSaveNote  Tool = "save_note" // 保存笔记
+	ToolSQLQuery  Tool = "sql_query" // 只读结构化数据库查询
 )
 
 // ToolCall 工具调用请求
@@ -126,6 +127,8 @@ func (te *ToolExecutor) Execute(ctx context.Context, call *ToolCall, confirmedTo
 		return te.executeAnalyze(*call)
 	case ToolSaveNote:
 		return te.executeSaveNote(*call)
+	case ToolSQLQuery:
+		return te.executeSQLQuery(ctx, *call, state, onToken)
 	default:
 		return ToolResult{
 			Output:  fmt.Sprintf("未知工具: %s", call.Tool),

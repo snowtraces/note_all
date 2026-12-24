@@ -43,6 +43,7 @@ type SessionContext struct {
 	ActiveTopic     string   // 当前话题关键词
 	LastIntent      string   // 上轮意图
 	ConfirmedTools  []string // 本 Session 已授权直接放行的高风险工具
+	LastSQL         string   // 上一轮 SQL 查询（用于多轮改写的上下文）
 }
 
 // ConversationMessage 内存中的消息结构
@@ -113,6 +114,7 @@ func (sm *SessionManager) LoadSession(sessionID uint) (*ConversationSession, err
 		json.Unmarshal([]byte(session.ActiveDocs), &context.ActiveDocuments)
 	}
 	context.ActiveTopic = session.ActiveTopic
+	context.LastSQL = session.LastSQL
 
 	// 从 LastIntent 解析 ConfirmedTools 字段
 	if strings.Contains(session.LastIntent, "|confirmed:") {
@@ -218,6 +220,7 @@ func (sm *SessionManager) UpdateContext(sessionID uint, context *SessionContext)
 			"active_docs":  string(activeDocsJSON),
 			"active_topic": context.ActiveTopic,
 			"last_intent":  lastIntentSaved,
+			"last_sql":     context.LastSQL,
 		}).Error
 }
 

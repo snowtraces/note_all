@@ -74,6 +74,12 @@ var DefaultToolPermissions = map[Tool]ToolPermission{
 		DefaultResult: PermissionAllow,
 		Description:   "保存笔记：持久化操作，中风险",
 	},
+	ToolSQLQuery: {
+		Tool:          ToolSQLQuery,
+		RiskLevel:     RiskLow,
+		DefaultResult: PermissionAllow,
+		Description:   "结构化查询笔记数据库：只读操作（仅允许 SELECT/WITH），低风险",
+	},
 }
 
 // NewPermissionManager 创建权限管理器

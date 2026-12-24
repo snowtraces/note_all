@@ -112,6 +112,8 @@ func (a *Agent) BuildSystemPrompt(includeMemory bool) string {
 
 	// 3. 记录协议 (Record Protocol)
 	sb.WriteString(prompt.Get("system_record_protocol", "=== RECORD PROTOCOL ===\n...\n"))
+	sb.WriteString("=== STRUCTURED DATA TOOL ===\n")
+	sb.WriteString("For precise counting, aggregation, time-range filtering, keyword containment, sorting or structured listing over the note database, call `Action: sql_query({\"query\": \"<用户自然语言问题>\"})` instead of semantic search. The tool generates and executes a read-only SQL query and returns the organized result.\n\n")
 
 	if includeMemory {
 		// 2. 身份与记忆 (Memory & Identity)
@@ -231,6 +233,10 @@ func (a *Agent) ask(ctx context.Context, sessionID uint, query string, onToken f
 		explicitIntent = IntentResult{Type: IntentRecord, Confidence: 1.0}
 		query = strings.ReplaceAll(query, "[[tool:save_note]]", "")
 		explicitIntentOverride = true
+	} else if strings.Contains(query, "[[tool:sql_query]]") {
+		explicitIntent = IntentResult{Type: IntentSQLQuery, Confidence: 1.0}
+		query = strings.ReplaceAll(query, "[[tool:sql_query]]", "")
+		explicitIntentOverride = true
 	}
 
 	// 将本 Session 已经持久化授权的工具自动并入本次的 confirmedTools 列表中
@@ -346,6 +352,8 @@ func (a *Agent) ask(ctx context.Context, sessionID uint, query string, onToken f
 			params["documents"] = append([]uint(nil), session.Context.ActiveDocuments...)
 		}
 		initialToolCalls = []ToolCall{{Tool: ToolGenerate, Parameters: params}}
+	case IntentSQLQuery:
+		initialToolCalls = []ToolCall{{Tool: ToolSQLQuery, Parameters: map[string]interface{}{"query": query}}}
 	case IntentFollowUp, IntentClarify:
 		// 追问/澄清：如果已有文档，不触发新检索
 		if len(session.Context.ActiveDocuments) > 0 {
@@ -991,8 +999,20 @@ func (a *Agent) updateContext(context *SessionContext, refs []ReferenceItem, int
 		// 切换：清空
 		context.ActiveDocuments = nil
 		context.ActiveTopic = ""
+	case IntentSQLQuery:
+		// 列表型 SQL 会返回命中文章；聚合查询则清空旧文档，避免污染后续追问。
+		if len(newDocs) > 0 {
+			context.ActiveDocuments = newDocs
+			context.ActiveTopic = a.queryRewriter.getDocumentTitle(newDocs[0])
+		} else {
+			context.ActiveDocuments = nil
+			context.ActiveTopic = ""
+		}
 	}
 
+	if intent.Type != IntentSQLQuery {
+		context.LastSQL = ""
+	}
 	context.LastIntent = string(intent.Type)
 }
 
@@ -1010,6 +1030,8 @@ func mapSubIntentToTool(intent IntentType) Tool {
 		return ToolGenerate
 	case IntentRecord:
 		return ToolSaveNote
+	case IntentSQLQuery:
+		return ToolSQLQuery
 	default:
 		return ToolSearch
 	}

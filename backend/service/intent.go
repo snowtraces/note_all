@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 
+	"note_all_backend/global"
 	"note_all_backend/pkg"
 	"note_all_backend/pkg/prompt"
 	"note_all_backend/pkg/synonym"
@@ -27,6 +28,7 @@ const (
 	IntentGenerate  IntentType = "generate"   // 生成内容
 	IntentRecord    IntentType = "record"     // 记录/备忘
 	IntentFreeChat  IntentType = "free_chat"  // 随意闲聊/日常招呼
+	IntentSQLQuery  IntentType = "sql_query"  // 结构化数据查询（只读 SQL）
 )
 
 // IntentResult 意图分析结果
@@ -39,8 +41,8 @@ type IntentResult struct {
 
 // SubTask 子任务定义
 type SubTask struct {
-	Query  string
-	Intent IntentType
+	Query  string     `json:"query"`
+	Intent IntentType `json:"intent"`
 }
 
 // IntentAnalyzer 意图分析器
@@ -118,6 +120,40 @@ func ExtractReference(query string) string {
 // Analyze 分析意图
 func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, context *SessionContext) IntentResult {
 	query = strings.ToLower(strings.TrimSpace(query))
+	if context == nil {
+		context = &SessionContext{}
+	}
+
+	// 明确的身份/招呼类问题直接对话，不等待语义模型。
+	if ia.isDirectFreeChat(query) {
+		return IntentResult{
+			Type:       IntentFreeChat,
+			Confidence: 0.95,
+		}
+	}
+
+	// 纯裸实体查询（如“Go”“图工程”）仍可直接检索，避免无意义延迟；
+	// 带动作、数量、时间范围或完整句式的输入一律交给 LLM 语义判断。
+	if len(history) == 0 && ia.isBareEntityLookup(query) {
+		return IntentResult{
+			Type:       IntentSearch,
+			Confidence: 0.82,
+		}
+	}
+
+	// 语义意图识别优先：带会话历史与上下文交给 LLM，
+	// 由它决定 sql_query / search / follow_up / multi_step 等意图。
+	if result, err := ia.analyzeWithLLMChecked(query, history, context); err == nil {
+		return result
+	} else {
+		log.Printf("[IntentAnalyzer] LLM 语义意图识别失败，回退规则路由: %v", err)
+	}
+
+	return ia.analyzeWithRules(query, history, context)
+}
+
+// analyzeWithRules 规则兜底：仅在 LLM 不可用或返回非法结果时使用。
+func (ia *IntentAnalyzer) analyzeWithRules(query string, history []ConversationMessage, context *SessionContext) IntentResult {
 
 	// 优先级 1: 多步任务（包含拆解关键词）
 	if ia.isMultiStep(query) {
@@ -215,15 +251,6 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 		}
 	}
 
-	// 优先级 5.5: 身份/问候类问题必须直接对话，不能被后面的
-	// “X 是什么”知识问句规则误送进知识库检索。
-	if ia.isDirectFreeChat(query) {
-		return IntentResult{
-			Type:       IntentFreeChat,
-			Confidence: 0.95,
-		}
-	}
-
 	// 显式操作词（总结、对比、生成、检索等）优先于一般疑问句。
 	// 例如“React 和 Vue 有什么不同？”应识别为 compare，而不是 search。
 	basicIntent, confidence := ia.detectWithJieba(query)
@@ -255,10 +282,10 @@ func (ia *IntentAnalyzer) Analyze(query string, history []ConversationMessage, c
 		}
 	}
 
-	// 优先级 6: LLM 意图识别（只处理规则无法稳定判断的模糊表达）
-	log.Printf("[IntentAnalyzer] 低置信度意图，触发 LLM 识别...")
-	llmIntent := ia.analyzeWithLLM(query, history)
-	return llmIntent
+	return IntentResult{
+		Type:       IntentNewTopic,
+		Confidence: 0.5,
+	}
 }
 
 // detectWithJieba 使用 Jieba 分词进行意图识别
@@ -309,8 +336,37 @@ func (ia *IntentAnalyzer) detectWithJieba(query string) (IntentType, float32) {
 	return IntentNewTopic, 0.4
 }
 
-// analyzeWithLLM 使用 LLM 进行意图识别
-func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMessage) IntentResult {
+// analyzeWithLLM 使用 LLM 进行意图识别（忽略错误，供内部兜底调用）
+func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMessage, context *SessionContext) IntentResult {
+	result, err := ia.analyzeWithLLMChecked(query, history, context)
+	if err != nil {
+		return IntentResult{Type: IntentNewTopic, Confidence: 0.5}
+	}
+	return result
+}
+
+// normalizeIntentName 归一化模型输出的意图名称，并拒绝未知值。
+func normalizeIntentName(raw string) (IntentType, bool) {
+	name := strings.ToLower(strings.TrimSpace(raw))
+	switch name {
+	case "sql", "data_query", "db_query", "database_query":
+		name = string(IntentSQLQuery)
+	}
+	switch IntentType(name) {
+	case IntentNewTopic, IntentFollowUp, IntentClarify, IntentSwitch,
+		IntentMultiStep, IntentSearch, IntentSummarize, IntentCompare,
+		IntentGenerate, IntentRecord, IntentFreeChat, IntentSQLQuery:
+		return IntentType(name), true
+	default:
+		return "", false
+	}
+}
+
+// analyzeWithLLMChecked 使用 LLM 进行带上下文语义意图识别；返回错误以区分“LLM 不可用”。
+func (ia *IntentAnalyzer) analyzeWithLLMChecked(query string, history []ConversationMessage, context *SessionContext) (IntentResult, error) {
+	if strings.TrimSpace(global.Config.LlmApiUrl) == "" {
+		return IntentResult{}, fmt.Errorf("LLM 未配置")
+	}
 	// 构建 prompt，要求返回 JSON 格式，并携带历史对话上下文
 	promptTemplate := prompt.Get("intent_analyzer", `你是一个意图识别与任务拆解引擎。请分析用户的输入意图。
 可选意图类型：
@@ -321,6 +377,7 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 - generate: 创作、写报告、生成新内容
 - follow_up: 对前文的深入追问（例如：在上轮对话引导或上下文选择下做出的具体选择、补充、回答或澄清）
 - record: 随手记、备忘（通常很短且没有明显指令，如“记一下xxx”、“存一下xxx”）
+- sql_query: 对本地笔记数据库做结构化统计、计数、筛选、排序或列表查询（例如“本周新增了多少篇文章”“找一下包含某关键词的文章”“按标签统计笔记数量”）
 
 如果任务包含多个步骤（如“先找A再总结”），请拆解为 sub_tasks。
 请只输出纯 JSON 格式：
@@ -334,21 +391,36 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 
 	// 格式化最近的上下文历史，帮助大模型做出精准的多轮意图判断
 	var historyContext string
+	historyContext = "\n[会话上下文]\n"
+	if context != nil {
+		if context.LastIntent != "" {
+			historyContext += fmt.Sprintf("- 上一轮意图: %s\n", context.LastIntent)
+		}
+		if context.LastSQL != "" {
+			historyContext += fmt.Sprintf("- 上一轮已执行的 SQL: %s\n", truncateRunes(context.LastSQL, 500))
+		}
+		if context.ActiveTopic != "" {
+			historyContext += fmt.Sprintf("- 当前话题: %s\n", context.ActiveTopic)
+		}
+		if len(context.ActiveDocuments) > 0 {
+			historyContext += fmt.Sprintf("- 当前活跃文档 ID: %v\n", context.ActiveDocuments)
+		}
+	}
 	if len(history) > 0 {
-		historyContext = "\n[历史对话上下文（按时间正序排列）]\n"
+		historyContext += "\n[历史对话上下文（按时间正序排列）]\n"
 		startIdx := 0
-		if len(history) > 4 {
-			startIdx = len(history) - 4
+		if len(history) > 6 {
+			startIdx = len(history) - 6
 		}
 		for _, msg := range history[startIdx:] {
 			contentSnippet := msg.Content
-			if len([]rune(contentSnippet)) > 150 {
-				contentSnippet = string([]rune(contentSnippet)[:150]) + "..."
+			if len([]rune(contentSnippet)) > 240 {
+				contentSnippet = string([]rune(contentSnippet)[:240]) + "..."
 			}
 			historyContext += fmt.Sprintf("[%s]: %s\n", msg.Role, contentSnippet)
 		}
-		historyContext += "\n"
 	}
+	historyContext += "\n"
 
 	fullQuery := fmt.Sprintf(promptTemplate, historyContext, query)
 
@@ -358,8 +430,7 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 	}, "你是一个精准的语义分析助手。", 512)
 
 	if err != nil {
-		log.Printf("[IntentAnalyzer] LLM 识别失败: %v", err)
-		return IntentResult{Type: IntentNewTopic, Confidence: 0.5}
+		return IntentResult{}, err
 	}
 
 	// 智能解析 JSON
@@ -372,35 +443,32 @@ func (ia *IntentAnalyzer) analyzeWithLLM(query string, history []ConversationMes
 	// 寻找 JSON 块
 	re := regexp.MustCompile(`(?s)\{.*\}`)
 	jsonStr := re.FindString(response)
-	if jsonStr != "" {
-		if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
-			log.Printf("[IntentAnalyzer] 解析 LLM JSON 失败: %v", err)
-		}
+	if jsonStr == "" {
+		return IntentResult{}, fmt.Errorf("LLM 意图响应中未找到 JSON")
+	}
+	if err := json.Unmarshal([]byte(jsonStr), &result); err != nil {
+		return IntentResult{}, fmt.Errorf("解析 LLM 意图 JSON 失败: %v", err)
 	}
 
-	intentType := IntentType(result.Intent)
-	if intentType == "" {
-		// 关键词兜底
-		if strings.Contains(response, "free_chat") {
-			intentType = IntentFreeChat
-		} else if strings.Contains(response, "search") {
-			intentType = IntentSearch
-		} else if strings.Contains(response, "summarize") {
-			intentType = IntentSummarize
-		} else if strings.Contains(response, "compare") {
-			intentType = IntentCompare
-		} else if strings.Contains(response, "generate") {
-			intentType = IntentGenerate
-		} else {
-			intentType = IntentNewTopic
+	intentType, ok := normalizeIntentName(result.Intent)
+	if !ok {
+		return IntentResult{}, fmt.Errorf("LLM 返回了未知意图: %q", result.Intent)
+	}
+	confidence := result.Confidence
+	if confidence <= 0 {
+		confidence = 0.8
+	}
+	for i := range result.SubTasks {
+		if normalized, ok := normalizeIntentName(string(result.SubTasks[i].Intent)); ok {
+			result.SubTasks[i].Intent = normalized
 		}
 	}
 
 	return IntentResult{
 		Type:       intentType,
-		Confidence: result.Confidence,
+		Confidence: confidence,
 		SubTasks:   result.SubTasks,
-	}
+	}, nil
 }
 
 // isMultiStep 检测是否为多步任务
@@ -479,7 +547,7 @@ func (ia *IntentAnalyzer) parseMultiStep(query string) []SubTask {
 
 	// 如果正则解析得到的子任务太少或太简单，尝试 LLM 解析
 	if len(tasks) <= 1 && len([]rune(query)) > 15 {
-		llmResult := ia.analyzeWithLLM(query, nil)
+		llmResult := ia.analyzeWithRulesSafeLLM(query)
 		if len(llmResult.SubTasks) > 1 {
 			return llmResult.SubTasks
 		}
@@ -575,6 +643,11 @@ func (ia *IntentAnalyzer) detectSubIntent(query string) IntentType {
 	}
 
 	return IntentSearch
+}
+
+// analyzeWithRulesSafeLLM 供多步拆解兜底使用，避免递归调用 Analyze。
+func (ia *IntentAnalyzer) analyzeWithRulesSafeLLM(query string) IntentResult {
+	return ia.analyzeWithLLM(query, nil, &SessionContext{})
 }
 
 // isLikelyFollowUp 检测是否可能是追问（短查询）
@@ -706,7 +779,46 @@ func (ia *IntentAnalyzer) isBareEntityLookup(query string) bool {
 	if fields := strings.Fields(normalized); len(fields) > 4 {
 		return false
 	}
-	return hasIndependentSubject(normalized)
+	return isPureNounPhrase(normalized)
+}
+
+// isPureNounPhrase 只放行纯名词短语（如“图工程”“Go”“vector database”），
+// 含动词、数量词、时间词或副词的句子必须交给 LLM 做语义意图判断。
+func isPureNounPhrase(text string) bool {
+	jieba := synonym.GetJieba()
+	if jieba == nil {
+		return wordEntityRegexp.MatchString(text) && !strings.ContainsAny(text, "多少几篇个条周月年新包含统计")
+	}
+	tags := jieba.Tag(text)
+	if len(tags) == 0 || len(tags) > 5 {
+		return false
+	}
+	hasNoun := false
+	for _, tagged := range tags {
+		parts := strings.SplitN(tagged, "/", 2)
+		if len(parts) != 2 {
+			return false
+		}
+		word := strings.TrimSpace(parts[0])
+		pos := parts[1]
+		if word == "" || pos == "x" || pos == "w" {
+			continue
+		}
+		if pos == "eng" || strings.HasPrefix(pos, "n") {
+			hasNoun = true
+			continue
+		}
+		return false
+	}
+	return hasNoun
+}
+
+func truncateRunes(text string, max int) string {
+	runes := []rune(text)
+	if len(runes) <= max {
+		return text
+	}
+	return string(runes[:max]) + "..."
 }
 
 func (ia *IntentAnalyzer) isDirectFreeChat(query string) bool {
