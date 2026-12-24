@@ -183,7 +183,7 @@ const CodeBlockComponent = ({ node, updateAttributes, editor, getPos }) => {
   return (
     <NodeViewWrapper className="tiptap-codeblock-wrapper">
       <div className="bg-code rounded-xl border border-borderSubtle/60 my-6 overflow-hidden">
-        <div className="bg-code-header px-4 py-2.5 flex items-center justify-between border-b border-borderSubtle/60">
+        <div className="bg-code-header px-3 py-1.5 flex items-center justify-between border-b border-borderSubtle/60">
           <div className="flex items-center gap-1 flex-wrap">
             {isEditable ? (
               <button
